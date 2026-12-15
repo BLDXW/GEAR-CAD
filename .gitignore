@@ -1,0 +1,9 @@
+.venv/
+weights/
+results/
+samples/
+__pycache__/
+*.pt
+*.log
+*.sqlite
+.env
