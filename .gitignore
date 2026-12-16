@@ -1,4 +1,9 @@
 .venv/
+.venv.*/
+.runtime/
+.tools/
+.torchstage/
+setup_check*/
 weights/
 results/
 samples/

@@ -20,5 +20,8 @@ https://github.com/facebookresearch/vggt/archive/a288dd0f14786c93483e45524328726
 放入 weights/model.pt 或在窗口选择。程序核对 SHA256。建议先用 3 至 5 张有重叠的清晰照片，仅放拟合照片，审核图放在别的子目录。
 照片模式先保存 observations.npz 和 gei.json。若勾选 BA，轨迹不足或验证失败保留原相机，成功则输出 ba.npz 和 gei_ba.json。原始深度未因 BA 重训。无尺度的深度不可直接当作度量深度输入。
 如需自动接到孔板精化，在照片目录放 project.json，格式参考 samples/plate/scene.json。fit 的 image 须为目录中的文件名，audit 图片用子目录相对路径，审核 K,R,t 必须独立标定。另加 alignment 对象，包含正数 scale、3×3 旋转 Q 和三维 offset，定义 X_vggt = scale Q X_CAD + offset，须对应最终使用的相机。程序用预测值替代拟合相机参数并保留独立审核相机。不得在未经验证情况下把 trusted_calibration 设为 true。没有可信配准时只提取观测。闭环只使用相机和图像，VGGT 相对深度未获切孔权限。
-本版没有集成通用大模型初始 CAD 生成，默认不调用外部 AI。其他零件、自动配准和照片到任意 CAD 尚未实现。未在 Windows 或真实 VGGT 权重上实测。测试命令 python -m unittest -q。命令行示例 python engine.py demo . output . 1
+本版没有集成通用大模型初始 CAD 生成，默认不调用外部 AI。其他零件、自动配准和照片到任意 CAD 尚未实现。Windows CPU 合成示例已通过，真实 VGGT 权重推理尚未验证。测试命令 python -m unittest -q。命令行示例 python engine.py demo . output . 1
 GitHub 版本使用 generate_samples.py 在本地生成合成样例。首次双击 START.bat 自动运行，也可以手动运行 python generate_samples.py。
+
+在项目目录运行 START.bat --check 可检查基础依赖并验证 CadQuery 建模，缺少依赖时会尝试安装。检查成功后退出，不启动窗口。
+迁移目录后，若旧解释器无法启动且本地保留了 .tools/bin/uv.exe 和 .runtime 下带补丁版本号的 CPython 3.12，启动脚本会尝试就地重建虚拟环境启动器。上述工具不随源码分发。旧的 pip.exe 等命令可能仍指向原目录，请使用 .venv\Scripts\python.exe -m pip。若缺少本地运行时，请先将 .venv 改名备份，再用 Python 3.12 重新启动并按需安装 VGGT。
