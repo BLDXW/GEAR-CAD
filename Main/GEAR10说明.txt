@@ -1,0 +1,18 @@
+GEAR-CAD 1.0 Preview 本机入口
+双击 根目录 START.bat，输入 1 到 5。START.bat 和 LOCAL.bat 也启动 1.0，旧工作台入口为 START_046.bat。
+每次生成 Main\results\gear10_时间戳。成功导出后看 gear\result.step 与 gear\report.json。
+状态 accept 表示候选通过独立视角审核。rollback 表示回退，no_improvement 表示没有更优候选，baseline 表示未指定搜索字段。后三者保留初始模型。final_score 是最终模型拟合视图均分，审核视角分数单列于 audit，不能当成尺寸精度。
+
+1 离线自检。合成点云、掩码、配准、孔半径精化、审核和 STEP 回读。无需密钥。
+2 已标定工程。可选 模式 1 生成的 input\scene.json（旁边有 plan.json），或历史的 registered.json。需要 views、独立 fit/audit 分组、相机 K R t、图像和掩码，模型和相机须已对齐。旧版 0.4.6 孔板请使用 START_046.bat。
+3 照片和本地 CAD。专用文件夹内放 4 至 20 张不同视角照片，以及 initial.json（特征数组）或 plan.json（CRAFT 1.0）。不会直接导入 STEP。按文件名排序每第 4 张用于审核。背景建议纯色，可在 masks 子目录提供同名 PNG 前景白色掩码。VGGT 需要较多内存。拟合点云只使用拟合照片，审核相机由第二次联合推理估计，并非独立外部标定。
+4 照片和在线 CRAFT。默认 GPT-6.3 Astra。可预设 OPENAI_API_KEY 或在弹窗中输入，仅当次使用。只发送拟合图，可能收费。支持轴对齐长方体、圆柱、平移及可展开的并差。未配置服务时优先用 1 至 3。
+5 默认与初建共用 GPT-6.3 Astra 和 OpenAI 密钥。若另外指定 GEAR_CHAT_URL，须独立配置 GEAR_KEY 和相应 GEAR_MODEL。数值搜索停滞时最多请求三轮，发送拟合前景、渲染图、特征与评分。仅允许 steps 中的字段，每轮变化不超过 4 倍步长。无可编辑字段或拟合分数已足够时跳过。不要在脚本里存密钥。
+照片模式默认锁定首个基体。可在照片目录用 steps.json 指定搜索字段，例如 {"hole.r":1}，单位 mm。已知矩形基体 X 宽度可校准尺度，否则沿用初值尺度。相机、配准和照片精度需实测。
+命令行例子（在 Main 下）
+GEAR10.bat --self-test
+GEAR10.bat 模式 1 生成的 input\scene.json
+GEAR10.bat "D:\photos" --width 40
+在线初建追加 --craft，在线初建和纠错追加 --craft --live。命令行标志直接授权对应网络请求。
+
+

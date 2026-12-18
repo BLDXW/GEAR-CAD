@@ -1,12 +1,14 @@
 @echo off
+setlocal
 cd /d "%~dp0"
-if not exist runtime\.venv\Scripts\python.exe (
+set "PY=runtime\.venv\Scripts\python.exe"
+if not exist "%PY%" (
  py -3.12 -m venv runtime\.venv || goto fail
 )
-runtime\.venv\Scripts\python.exe -c "import cv2,cadquery,scipy,PIL,tkinter" || runtime\.venv\Scripts\python.exe -m pip install -r CORE\requirements.txt || goto fail
-call CORE\LOCAL.bat
-exit /b
+"%PY%" -c "import tkinter,cv2,scipy,numpy,cadquery,PIL" || "%PY%" -m pip install -r Main\requirements.txt || goto fail
+call Main\START.bat %*
+exit /b %errorlevel%
 :fail
 echo Check Python 3.12 x64, Tk and network.
-pause
+if "%~1"=="" pause
 exit /b 1

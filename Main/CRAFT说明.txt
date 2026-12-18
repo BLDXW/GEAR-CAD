@@ -1,0 +1,13 @@
+GEAR-CAD 0.4.6 + CRAFT 0.9.1 桥接使用说明
+
+启动 START_046.bat，在运行模式里选择 CRAFT。
+1. 离线示例自动生成三张合成图，输出目录下 out/gear/result.step 和 report.json 为模型与审核记录。
+2. 本地 JSON 方案先选 离线示例生成的 scene.json，点开始，再选同目录 plan.json。输出见 gear/result.step 和 gear/report.json。
+3. 在线照片或在线文本也需要场景。在线照片只将 fit 视角发给模型。在线文本按弹窗输入描述。连接前请配置本机 OPENAI_API_KEY 并重启工作台。在线调用可能收费，未做真实推理验证。请求保存在结果目录 request.json，请注意本地隐私。
+4. CRAFT_CHECK.bat 可单独运行临时离线自检。未启用 ChromaDB 知识库，相关警告不影响自检。
+
+输入参考 samples\craft091。每个视角包含已去畸变图 image、同尺寸前景二值 mask（背景为零）、内参 K、世界至相机旋转 R 与平移 t（毫米）、独立 group 和 split（fit 或 audit）。相机必须与模型对齐。旧版孔板场景不能直接代用。
+steps 给出特征参数的搜索步长（毫米），例如 {"hole.r":1}。按指定字段依次搜索正负步长、半步和四分之一步。未设置时仅导出初始模型。若生成的特征名不同，参考 native_plan.json 修改 steps 后用本地方案重跑。命令行可加 --offset X Y Z 平移对齐。
+支持 CRAFT 1.0 盒、圆柱、平移及可展开为单实体的并差操作。不支持旋转、扫掠和复杂嵌套。在线管线在原生规划之后取出 JSON，由 CadQuery 建模，不调用 OpenSCAD。
+报告 accept 表示通过独立审核，rollback 表示回退，no_improvement 表示拟合未改进，baseline 表示仅导出基准。后面三种状态导出原始模型。评分复用 VISTA，合成验证不代表真实照片精度。
+

@@ -1,0 +1,5 @@
+GEAR-CAD 1.0 Preview
+双击 START.bat 打开 1.0 菜单。第一次建议选 1。详细操作见 GEAR10说明.txt。
+模式 2 可选 samples\craft091\scene.json。模式 4、5 需要 OpenAI API 密钥并可能计费。
+本目录含程序源码、示例、测试及说明，运行时使用上一级的 runtime、weights 和 CRAFT-main。迁移时请保留这些目录的相对位置。
+旧版兼容工作台可运行 START_046.bat。README.txt 和 README_046.md 为旧版文档。

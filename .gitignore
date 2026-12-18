@@ -8,3 +8,10 @@ __pycache__/
 *.sqlite*
 *.pt
 .env
+.env.*
+keys.json
+*.log
+CRAFT-main/
+GEI45-Old/
+Main/samples/craft091/
+Main/samples/depth/
