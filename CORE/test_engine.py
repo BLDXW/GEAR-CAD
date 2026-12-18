@@ -4,8 +4,6 @@ class Integration(unittest.TestCase):
     def test_cached(self):
         with tempfile.TemporaryDirectory() as td:
             out=Path(td)
-            from generate_samples import generate
-            generate()
             src=out/'fit';shutil.copytree('samples/plate',src)
             cfg=json.loads((src/'scene.json').read_text())
             fit=cfg['views'][:2]

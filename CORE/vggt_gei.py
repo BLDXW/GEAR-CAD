@@ -92,7 +92,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument('--images',type=Path,default=Path('photos'))
     p.add_argument('--out',type=Path,default=Path('output'))
-    p.add_argument('--weights',type=Path,default=Path('weights/model.pt'))
+    p.add_argument('--weights',type=Path,default=(Path(__file__).resolve().parent.parent/'weights/model.pt'))
     p.add_argument('--device',choices=['auto','cpu','cuda'],default='auto')
     p.add_argument('--ba',type=Path)
     p.add_argument('--reuse',action='store_true')

@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-set P=.venv\Scripts\python.exe
+set P=..\runtime\.venv\Scripts\python.exe
 %P% -c "import torch,torchvision;print(torch.__version__,torch.cuda.is_available())" || goto fail
 %P% -m pip install einops "huggingface_hub>=0.25,<1" safetensors || goto fail
 %P% -m pip install --no-deps https://github.com/facebookresearch/vggt/archive/a288dd0f14786c93483e45524328726ab7b1b4ce.zip || goto fail

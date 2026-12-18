@@ -1,29 +1,24 @@
-# GEAR-CAD
+# GEAR-CAD v0.4.6
 
-v0.4.5（GEI + EAC） · 多视角 CAD 工作台（Windows 研究原型）
+多视角机械零件 CAD 研究原型。当前支持已标定矩形孔板的孔径、孔心精化，以及配准深度图上的直孔新增。
 
-使用 Python 3.12，解压后双击 START.bat 并选择「一键示例」。支持已标定孔板精化、配准深度增孔及独立审核回退。VGGT 照片模式默认输出相对尺度几何观测，不保证任意照片直接生成 CAD。
+## Windows 快速开始
 
-[安装与输入说明](README.txt) · [另一路线](https://github.com/BLDXW/mechanical-reconstruction-console)
+安装带 Tk 和 py 启动器的 Python 3.12 x64。解压完整仓库，双击根目录 START.bat。首次启动需要联网安装依赖。选择一键示例，检查输出目录的 cad/candidate.step 和 cad/report.json。CPU 示例无需模型权重或 API 密钥。
 
-样例为合成数据。权重需另行下载。本项目为独立研究原型。
+## 验收机制
 
-## Windows CPU 实验记录
+GEI 提供孔缘观测，EAC 拟合参数或提出结构修改。候选提交前，在留出视角上比较孔口区域、边缘以及灰度或深度。几何检查或视觉验收失败时保留基准。详见 [评分与限制](CORE/README_046.md)。这是借鉴 VISTA 思路的独立局部实现。合成示例无法证明真实照片精度，照片模式不判定孔是否贯通。
 
-在项目目录的命令提示符中运行以下命令。示例输出目录须为新目录。
+## 复现
 
-```bat
-START.bat --check
-.venv\Scripts\python.exe -m unittest discover
-.venv\Scripts\python.exe engine.py demo . results\demo_cpu weights\model.pt 1
-```
+在仓库根目录执行以下命令，先运行一次 START.bat 安装依赖。
 
-本地 0.4.5 工作台使用 Python 3.12.16、CadQuery 2.7.0，43 项测试通过。以下为一次运行的三组独立合成实验，未使用 VGGT 权重。
+~~~bat
+cd CORE
+..\runtime\.venv\Scripts\python.exe -m unittest discover
+~~~
 
-| 实验 | 实测结果 |
-| --- | --- |
-| 相机束调整（BA） | 重投影误差中位数从 4.319 降至 0.086 像素，P90 从 6.082 降至 0.160 像素 |
-| 已标定孔板精化 | 孔口半径 3.407 mm，通过独立审核并导出 `cad/candidate.step` |
-| 配准深度增孔 | A 通过，B 因几何冲突回退，修正后通过，导出 `core/3.step` |
+CORE/samples/plate 提供已标定的合成照片和 scene.json。深度演示由 run.py 生成。可选 VGGT 模式需在同一环境安装匹配的 torch 和 torchvision，再运行 CORE/VGGT_INSTALL.bat，将 VGGT-1B 权重放在根目录 weights/model.pt。仅提供照片时默认输出相对尺度观测，生成 STEP 还需要配准和受支持的基准模型。
 
-PyTorch 2.8.0 CPU 和 VGGT 已通过导入检查。真实照片推理及端到端精度尚未验证。缺少可信尺度和配准时，照片模式仅输出相对尺度观测。
+[另一条重建路线](https://github.com/BLDXW/mechanical-reconstruction-console)

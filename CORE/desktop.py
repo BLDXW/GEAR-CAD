@@ -7,16 +7,16 @@ ROOT=Path(__file__).resolve().parent
 modes=['一键示例  /  CPU','照片文件夹  /  VGGT','已标定孔板  /  scene.json','度量深度  /  depth.json']
 tips=['无需下载模型。运行 BA、合成图像孔径精化和独立的增孔回退示例。','只放拟合图。附 project.json 可尝试精化已有孔板，否则输出相对尺度观测。','选择已标定场景。检查参考孔并精化目标孔的中心和半径。','选择已配准的深度工程。逐孔审核后导出已接受的特征。']
 def app():
-    root=tk.Tk();root.title('GEAR-CAD   |   CAD 工作台   0.4.5')
+    root=tk.Tk();root.title('GEI + EAC   |   CAD 工作台   0.4.6 VISTA')
     root.geometry('850x635');root.minsize(720,560)
     style=ttk.Style();style.configure('.',font=('Microsoft YaHei UI',10))
     top=tk.Frame(root,bg='#122943');top.pack(fill='x')
-    tk.Label(top,text='GEAR-CAD     /     多视角 CAD 工作台',font=('Microsoft YaHei UI',16,'bold'),bg='#122943',fg='white',pady=16,padx=20).pack(side='left')
+    tk.Label(top,text='GEI  +  EAC     /     多视角 CAD 工作台',font=('Microsoft YaHei UI',16,'bold'),bg='#122943',fg='white',pady=16,padx=20).pack(side='left')
     f=ttk.Frame(root,padding=20);f.pack(fill='both',expand=True);f.columnconfigure(1,weight=1);f.rowconfigure(8,weight=1)
     ttk.Label(f,text='运行模式').grid(row=0,column=0,sticky='w')
     mode=ttk.Combobox(f,values=modes,state='readonly');mode.current(0);mode.grid(row=0,column=1,columnspan=2,sticky='ew')
     hint=ttk.Label(f,foreground='#126657',wraplength=650);hint.grid(row=1,columnspan=3,sticky='w',pady=9)
-    vals=[tk.StringVar(value=str(x)) for x in ['',ROOT/'weights/model.pt',ROOT/'results']]
+    vals=[tk.StringVar(value=str(x)) for x in ['',ROOT.parent/'weights/model.pt',ROOT/'results']]
     inputs=[]
     def pick(i):
         if i==2 or (i==0 and mode.current()==1):p=filedialog.askdirectory()
@@ -76,3 +76,4 @@ def app():
     root.protocol('WM_DELETE_WINDOW',lambda:messagebox.showinfo('运行中','请等任务结束后关闭窗口。') if state['busy'] else root.destroy())
     poll();root.mainloop()
 if __name__=='__main__':app()
+
