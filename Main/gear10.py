@@ -2,6 +2,7 @@ from pathlib import Path
 import argparse, json, os, subprocess, sys
 from craft091 import check,read,convert,fixture
 from correction10 import provider,settings
+from astra10 import config as ai_config, profile as ai_profile
 from solid09 import camera,png
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parent
@@ -177,7 +178,7 @@ def initialize(args,src,out,fit):
         job=out/'request.json'
         flow.save(job,dict(images=[v['image'] for v in fit]))
         dest=out/'native_plan.json'
-        subprocess.run([args.craft_python,'-X','utf8',str(CORE/'craft091.py'),'_worker',str(root),str(job),str(dest)],check=True,timeout=1500)
+        subprocess.run([args.craft_python,'-X','utf8',str(CORE/'craft091.py'),'_worker',str(root),str(job),str(dest)],check=True,timeout=int(os.getenv("GEAR_CRAFT_TIMEOUT","1800")))
         p=convert(json.loads(read(dest)))
     elif (src/'initial.json').exists():
         p=json.loads(read(src/'initial.json'))
@@ -208,10 +209,46 @@ def finish(scene,out,args):
             v[k]=str((scene.parent/v[k]).resolve())
     scene=out/'registered.json'
     flow.save(scene,cfg)
-    report=flow.run(scene,out/'gear',provider if args.live else None)
+    mode=cfg.get('refinement_mode','legacy09')
+    if getattr(args,'legacy_refine',False):mode='legacy09'
+    if mode=='adaptive11':
+        if args.live:raise ValueError('1.1 continuous host does not authorize structural AI; --legacy-refine --live uses the old mechanism')
+        import refine11
+        report=refine11.run(scene,out/'gear')
+    elif mode=='legacy09':
+        report=flow.run(scene,out/'gear',provider if args.live else None)
+    else:raise ValueError('Unknown refinement_mode: '+str(mode))
     if report['errors']: raise RuntimeError('AI failed; inspect '+str(out/'gear/report.json'))
     print('Result:',report['status'],'; final fit score',report['final_score'])
+    if report.get('reason'):print('Reason:',report['reason'])
+    if report.get('audit_decision'):print('Audit:',report['audit_decision'])
     print(out/'gear'/'result.step')
+    return report
+
+
+def benchcad_scene(src,out,args):
+    from evidence11 import FRONTS
+    check(args.initial is not None and args.initial.is_file(),'Provide --initial path to a GEAR initial.json')
+    check(not args.craft and not args.live and args.width is None and not args.legacy_refine,'BenchCAD mode reuses an existing initial CAD, no API or width override')
+    photos=src/'photos' if (src/'photos').is_dir() else src
+    views=prepare(photos,out)
+    check(len(views)==4,'BenchCAD mode requires exactly four official views in order')
+    for i,v in enumerate(views):
+        check(v['width']==v['height']==256,'Use the official 256x256 BenchCAD views')
+        v.update(projection='orthographic',front=FRONTS[i],parallel_scale=.55)
+    p=json.loads(read(args.initial));build(p)
+    scene=out/'benchcad_registered.json'
+    flow.save(scene,dict(initial=p,views=views,camera_calibration='trusted',refinement_mode='adaptive11',benchmark_protocol='three fit official ortho views; one audit; normalized longest stock X gauge'))
+    report=finish(scene,out,args)
+    if args.benchcad_source:
+        ref=src/'reference/truth.step';iou_path=args.benchcad_source/'benchcad_core/scoring/iou.py'
+        check(ref.is_file() and iou_path.is_file(),'Missing evaluation STEP or official BenchCAD scorer')
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('official_benchcad_iou',iou_path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        score=module.iou_step_vs_step;check(score(ref,ref)==1.,'Official scorer failed reference self-test')
+        res=out/'gear/result.step';init=out/'gear/initial.step';check(score(res,res)==1. and score(init,init)==1.,'Official scorer failed CAD self-test')
+        report['benchmark']=dict(protocol='normalized 64^3 IoU; no rotation alignment; reference opened after audit',initial_iou=score(init,ref),final_iou=score(res,ref))
+        flow.save(out/'gear/report.json',report);print(json.dumps(report['benchmark'],indent=2))
     return report
 
 
@@ -259,6 +296,11 @@ def main():
     cli=argparse.ArgumentParser()
     cli.add_argument('source',type=Path,nargs='?')
     cli.add_argument('--self-test',action='store_true')
+    cli.add_argument('--version',action='version',version='GEAR-CAD 1.1.0-preview')
+    cli.add_argument('--benchcad',action='store_true',help='Known orthographic BenchCAD pilot (no VGGT, no AI)')
+    cli.add_argument('--initial',type=Path,help='Existing initial.json for --benchcad')
+    cli.add_argument('--benchcad-source',type=Path,help='Optional official scorer repository, evaluation after model selection only')
+    cli.add_argument('--legacy-refine',action='store_true',help='Explicit compatibility mode: original fixed-stock GEAR 1.0 refinement')
     cli.add_argument('--craft',action='store_true',help='Send fit photos to configured CRAFT service')
     cli.add_argument('--live',action='store_true',help='Send fit residuals to configured model on numeric stall')
     cli.add_argument('--width',type=float,help='Measured base box X width in mm')
@@ -266,13 +308,15 @@ def main():
     cli.add_argument('--craft-root',type=Path,default=ROOT/'CRAFT-main')
     cli.add_argument('--craft-python',default=os.environ.get('CRAFT_PYTHON',sys.executable))
     cli.add_argument('--out',type=Path)
+    cli.add_argument('--provider',choices=['kimi','openai'],help='Default kimi; can also set GEAR_PROVIDER')
+    cli.add_argument('--model',help='Provider model ID; default selected provider flagship')
     if len(sys.argv)==1:
         import tkinter as tk
         from tkinter import filedialog,messagebox,simpledialog
         root=tk.Tk()
         root.withdraw()
-        mode=simpledialog.askinteger("GEAR-CAD 1.0 preview",
-            "1  离线自检（建议首次运行）\n2  已标定 0.9 工程\n3  照片 + 本地 plan.json 或 initial.json\n4  照片 + GPT-6.3 Astra 初建\n5  照片 + GPT-6.3 Astra 初建及 AI 纠错\n输入模式编号",
+        mode=simpledialog.askinteger("GEAR-CAD 1.1 preview",
+            "1  离线自检（建议首次运行）\n2  已标定 0.9 工程\n3  照片 + 本地 plan.json 或 initial.json\n4  照片 + Kimi / Astra 初建\n5  旧版兼容：Kimi / Astra 初建及 AI 纠错\n输入模式编号",
             initialvalue=1,minvalue=1,maxvalue=5,parent=root)
         if mode is None:return
         if mode==1:sys.argv.append('--self-test')
@@ -287,26 +331,35 @@ def main():
             if mode>=4:
                 if not messagebox.askyesno('确认联网','拟合照片将交给配置的 CRAFT 服务。模式 5 还会向纠错服务发送拟合图、预测图、参数和评分。可能产生 API 费用。继续？',parent=root):return
                 sys.argv.append('--craft')
-            if mode==5:sys.argv.append('--live')
-            if mode>=4 and not os.getenv('OPENAI_API_KEY'):
-                secret=simpledialog.askstring('GPT-6.3 Astra','OpenAI API Key（仅本次运行使用，取消退出）',show='*',parent=root)
-                if not secret or not secret.strip():return
-                os.environ['OPENAI_API_KEY']=secret.strip()
-                del secret
+            if mode==5:sys.argv.extend(['--live','--legacy-refine'])
+            if mode>=4:
+                provider_name,model,_,keyvar=ai_profile()
+                if not os.getenv(keyvar):
+                    secret=simpledialog.askstring(model,keyvar+'（仅本次运行使用，取消退出）',show='*',parent=root)
+                    if not secret or not secret.strip():return
+                    os.environ[keyvar]=secret.strip()
+                    del secret
         root.destroy()
     a=cli.parse_args()
+    if a.provider:os.environ['GEAR_PROVIDER']=a.provider
+    if a.model:os.environ['GEAR_PROVIDER_MODEL']=a.model
+    if a.live and not a.legacy_refine:
+        if a.benchcad:cli.error('--benchcad cannot use --live')
+        print('Compatibility: --live uses legacy09 AI correction, not adaptive11.',flush=True);a.legacy_refine=True
+    if a.craft:ai_config()
     if a.live:settings()
-    if a.craft and not os.getenv('OPENAI_API_KEY') and not any((a.craft_root/'pipeline'/f).is_file() for f in ('keys.json','.env')):
-        raise ValueError('Missing CRAFT OPENAI_API_KEY. Use offline mode 1, 2 or 3.')
 
     out=(a.out or HERE/'results'/datetime.datetime.now().strftime('gear10_%Y%m%d_%H%M%S_%f')).resolve()
     out.mkdir(parents=True,exist_ok=False)
     print('Output',out,flush=True)
+    if a.craft or a.live:
+        os.environ['GEAR_USAGE_LOG']=str(out/'api_usage.jsonl')
     if a.self_test:
         check(not a.craft and not a.live,'Self-test is offline')
         return selftest(out,a)
     check(a.source is not None,'Choose a photo folder or 0.9 scene.json')
     src=a.source.resolve()
+    if a.benchcad:return benchcad_scene(src,out,a)
     if src.is_file():
         check(not a.craft and a.width is None,'Use a photo folder for CRAFT or width override')
         return finish(src,out,a)
@@ -320,14 +373,23 @@ def main():
     p=initialize(a,src,out,fit)
     transform,stats=align(cloud,p,fit)
     stats.update(scale_source='measured stock width' if a.width else 'initial CAD dimensions; not independently measured',
-                 craft_requested=a.craft,correction_enabled=a.live,craft_usage='not tracked' if a.craft else 'disabled')
+                 craft_requested=a.craft,correction_enabled=a.live,craft_usage='api_usage.jsonl' if a.craft else 'disabled')
     flow.save(out/'alignment.json',stats)
-    steps=json.loads(read(src/'steps.json')) if (src/'steps.json').exists() else defaults(p)
-    fields={f['id']+'.'+key for f in p[1:] for key in f['p']}
-    check(set(steps)<=fields,'Unknown or locked field in steps.json')
     scene=out/'registered.json'
-    flow.save(scene,dict(initial=p,views=[transform(v) for v in views],locked=[p[0]['id']],steps=steps))
-    if not steps:print('No editable dimensions, baseline export only. AI disabled.')
+    cfg=dict(initial=p,views=[transform(v) for v in views])
+    if a.legacy_refine:
+        steps=json.loads(read(src/'steps.json')) if (src/'steps.json').exists() else defaults(p)
+        fields={f['id']+'.'+key for f in p[1:] for key in f['p']}
+        check(set(steps)<=fields,'Unknown or locked field in steps.json')
+        cfg.update(refinement_mode='legacy09',locked=[p[0]['id']],steps=steps)
+        if not steps:print('No editable dimensions, baseline export only. AI disabled.')
+    else:
+        cfg.update(refinement_mode='adaptive11',camera_calibration='estimated',camera_source='VGGT plus CAD registration')
+        if (src/'steps.json').exists():
+            steps=json.loads(read(src/'steps.json'));check(isinstance(steps,dict),'steps.json must be a mapping');cfg['editable_fields']=list(steps)
+        if (src/'locked_fields.json').exists():
+            locked=json.loads(read(src/'locked_fields.json'));check(isinstance(locked,list) and all(isinstance(x,str) for x in locked),'locked_fields.json must be a list');cfg['locked_fields']=locked
+    flow.save(scene,cfg)
     print('Searching and auditing',flush=True)
     return finish(scene,out,a)
 

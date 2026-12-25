@@ -2,10 +2,19 @@
 import numpy as np
 
 def reduced(J,N,w,prior,tol):
-    w=np.sqrt(w)
-    k=N.shape[1] if prior else 0
-    B=w[:,None]*N
-    if k: B=np.vstack([B,prior*np.eye(k)])
+    """Eliminate nuisance modes with optional scalar or precision-root matrix prior.
+    A matrix L describes independent nuisance calibration residual L @ delta.
+    Zero rows/columns leave the corresponding modes unregularized.
+    """
+    w=np.sqrt(w);B=w[:,None]*N
+    if np.ndim(prior)==0:
+        if not np.isfinite(prior) or prior<0:raise ValueError('invalid nuisance prior')
+        L=float(prior)*np.eye(N.shape[1]) if prior else np.empty((0,N.shape[1]))
+    else:
+        L=np.asarray(prior,float)
+        if L.ndim!=2 or L.shape[1]!=N.shape[1] or not np.isfinite(L).all():raise ValueError('invalid nuisance precision root')
+    k=L.shape[0]
+    if k:B=np.vstack([B,L])
     U,s,_=np.linalg.svd(B,full_matrices=False)
     Q=U[:,s>tol]
     T=np.vstack([w[:,None]*J,np.zeros((k,J.shape[1]))])

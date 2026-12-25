@@ -59,7 +59,7 @@ class InterfaceTests(unittest.TestCase):
                 args=['gear10.py',str(self.src),'--out',str(out),'--weights',str(self.src/'plan.json'),'--width','40']
                 if mode>=4:args+=['--craft','--craft-root',str(self.d)]
                 if mode==5:args+=['--live']
-                with patch.object(sys,'argv',args),patch.dict(os.environ,OPENAI_API_KEY='dummy',GEAR_MODEL='mock',GEAR_KEY='dummy',GEAR_CHAT_URL='http://localhost/test'),patch.object(g.vg,'predict',self.infer),patch.object(g.subprocess,'run',self.craft),patch.object(g,'provider',return_value={'delta':{}}):
+                with patch.object(sys,'argv',args),patch.dict(os.environ,GEAR_PROVIDER='openai',OPENAI_API_KEY='dummy',GEAR_MODEL='mock',GEAR_KEY='dummy',GEAR_CHAT_URL='http://localhost/test'),patch.object(g.vg,'predict',self.infer),patch.object(g.subprocess,'run',self.craft),patch.object(g,'provider',return_value={'delta':{}}):
                     report=g.main()
                 self.assertTrue((out/'gear/result.step').is_file())
                 self.assertGreater(report['final_score'],.7)
