@@ -26,7 +26,11 @@ def build(features):
         if op in ('box','add_box','cut_box'):
             part=w.box(p['w'],p['l'],p['h'],centered=(True,True,False)).val()
         elif op in ('cylinder','add_cylinder','cut_cylinder'):
-            part=w.circle(p['r']).extrude(p['h']).val()
+            axis = f.get('axis','z')
+            if axis not in ('x','y','z'):
+                raise ValueError('Invalid cylinder axis')
+            direction = {'x':(1,0,0),'y':(0,1,0),'z':(0,0,1)}[axis]
+            part=cq.Solid.makeCylinder(p['r'],p['h'],(p['x'],p['y'],p['z']),direction)
         else: raise ValueError(op)
         if body is None: body=part
         else:

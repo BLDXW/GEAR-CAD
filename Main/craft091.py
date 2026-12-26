@@ -96,7 +96,17 @@ def convert(plan, offset=(0, 0, 0)):
         check("radius2" not in item, "Taper not supported")
         check(op in ("box", "cylinder"), "Unsupported primitive/operation: "+op)
         rot = item.get("rotation", [0]*3)
-        check(len(rot) == 3 and all(mm(v) == 0 for v in rot), "Rotated feature: "+key)
+        check(len(rot) == 3, "Rotation")
+        angles = [mm(v)/unit for v in rot]  # degrees, independent of length units
+        axis, sign = 2, 1
+        if any(angles):
+            check(op == "cylinder", "Rotated feature: "+key)
+            from scipy.spatial.transform import Rotation
+            direction = Rotation.from_euler("xyz", angles, degrees=True).apply([0, 0, 1])
+            axis = int(abs(direction).argmax())
+            sign = 1 if direction[axis] > 0 else -1
+            check(sum((v - (sign if i == axis else 0))**2 for i,v in enumerate(direction)) < 1e-18,
+                  "Oblique cylinder: "+key)
         pos = list(map(mm, item.get("position", [0]*3)))
         check(len(pos) == 3, "Position")
         x,y,z = [a+b for a,b in zip(pos, shift)]
@@ -111,8 +121,16 @@ def convert(plan, offset=(0, 0, 0)):
         else:
             h = mm(item["height"])
             p = dict(r=mm(item["radius"]))
-        p.update(x=x,y=y,z=z-h/2 if center else z,h=h)
-        output.append(dict(id=key, op=mode+op, p=p))
+        origin = [x,y,z]
+        if center:
+            origin[axis] -= h/2
+        elif sign < 0:
+            origin[axis] -= h
+        p.update(x=origin[0],y=origin[1],z=origin[2],h=h)
+        feature = dict(id=key, op=mode+op, p=p)
+        if axis != 2:
+            feature["axis"] = "xy"[axis]
+        output.append(feature)
 
     visit(plan["final_output"], "", offset)
     return output

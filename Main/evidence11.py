@@ -1,4 +1,4 @@
-"""GEAR 1.1 analytic evidence adapter: box stock + disjoint vertical through cuts.
+"""GEAR 1.1 analytic evidence adapter: box stock + disjoint axial cuts.
 Calibrated orthographic or pinhole projections. Unsupported CAD is never silently coerced.
 """
 from copy import deepcopy
@@ -16,7 +16,7 @@ class Unsupported(ValueError): pass
 
 class BoxBores:
     def __init__(self,plan):
-        if not 1<=len(plan)<=9 or plan[0]['op']!='box' or any(f['op']!='cut_cylinder' for f in plan[1:]):
+        if any(f.get('axis','z') != 'z' for f in plan) or not 1<=len(plan)<=9 or plan[0]['op']!='box' or any(f['op']!='cut_cylinder' for f in plan[1:]):
             raise Unsupported('Adaptive 1.1 supports a rectangular stock and up to eight vertical through bores')
         self.plan=deepcopy(plan);b=plan[0]['p'];w=float(b['w']);h=float(b['h'])
         self.width=w;self.center=np.array([b['x'],b['y'],b['z']+h/2],float)
@@ -52,6 +52,120 @@ class BoxBores:
             if height_changed:
                 lo=old_b['z']-a['z'];hi=a['z']+a['h']-(old_b['z']+old_b['h']);a['z']=float(b['z']-lo);a['h']=float(b['h']+lo+hi)
         return p
+
+class ChannelStock:
+    """Face-anchored axial cuts. Preserve blind depths, offsets and groove topology."""
+    def __init__(self, plan):
+        if not 2 <= len(plan) <= 33 or plan[0]['op'] != 'box':
+            raise Unsupported('Expected box stock with up to 32 axial cutters')
+        self.plan = deepcopy(plan)
+        b = plan[0]['p']
+        self.width = w = b['w']
+        self.center = np.array([b['x'], b['y'], b['z'] + b['h']/2])
+        self.size = np.array([w,b['l'],b['h']])/w
+        self.fields = [plan[0]['id']+'.l',plan[0]['id']+'.h']
+        q = list(self.size[1:])
+        self.cuts = []
+        for f in plan[1:]:
+            if f['op'] != 'cut_cylinder' or f.get('axis','z') not in ('x','y','z'):
+                raise Unsupported('Expected axial cylinder cuts')
+            a = 'xyz'.index(f.get('axis','z'))
+            u,v = [i for i in range(3) if i != a]
+            p = f['p']
+            pos = (np.array([p[k] for k in 'xyz'])-self.center)/w
+            end = pos[a]+p['h']/w
+            half = self.size/2
+            low,high = pos[a]<=-half[a]+1e-10, end>=half[a]-1e-10
+            if not (low or high):
+                raise Unsupported('Enclosed cavity')
+            # Both endpoints of a blind bore follow the entry face.
+            anchors = np.zeros(3)
+            anchors[a] = -1 if low else 1
+            for i in (u,v):
+                if abs(abs(pos[i])-half[i]) < 1e-10:
+                    anchors[i] = np.sign(pos[i])
+            self.cuts.append((a,u,v,pos,end,anchors,1 if high else -1))
+            self.fields.append(f['id']+'.r')
+            q.append(p['r']/w)
+        self.q = finite(q)
+        if not self.valid(self.q):
+            raise Unsupported('Unsupported cutter clearance or overlap')
+
+    def geometry(self,q):
+        delta = (np.array([1.,q[0],q[1]])-self.size)/2
+        for radius,(a,u,v,pos,end,anchors,side) in zip(q[2:],self.cuts):
+            yield a,u,v,pos+anchors*delta,end+side*delta[a],radius
+
+    def valid(self,q):
+        if len(q)!=len(self.q) or not np.isfinite(q).all() or not (.12<q[0]<=1 and .05<q[1]<=1):
+            return False
+        half = np.array([1.,q[0],q[1]])/2
+        boxes = []
+        for j,(a,u,v,pos,end,r) in enumerate(self.geometry(q)):
+            if not .004<r<.24 or min(end,half[a])-max(pos[a],-half[a])<.002:
+                return False
+            for i in (u,v):
+                if not self.cuts[j][5][i] and abs(pos[i])+r >= half[i]-.002:
+                    return False
+            if self.cuts[j][5][a] > 0 and pos[a]<=-half[a]+.002:
+                return False
+            if self.cuts[j][6] < 0 and end>=half[a]-.002:
+                return False
+            lo,hi = pos-r,pos+r
+            lo[a],hi[a] = pos[a],end
+            if any(np.all(lo<y+.002) and np.all(hi>x-.002) for x,y in boxes):
+                return False
+            boxes.append((lo,hi))
+        return True
+
+    def program(self,q):
+        if not self.valid(q):
+            raise ValueError('Invalid channel geometry')
+        result = deepcopy(self.plan)
+        w = self.width
+        b = result[0]['p']
+        if q[0]!=self.q[0]:
+            b['l']=float(q[0]*w)
+        if q[1]!=self.q[1]:
+            b.update(h=float(q[1]*w),z=float(self.center[2]-q[1]*w/2))
+        for f,new,old in zip(result[1:],self.geometry(q),self.geometry(self.q)):
+            a,u,v,pos,end,r = new
+            p = f['p']
+            for i,key in enumerate('xyz'):
+                if pos[i]!=old[3][i]:
+                    p[key]=float(self.center[i]+pos[i]*w)
+            if r!=old[5]:
+                p['r']=float(r*w)
+            if abs(end-pos[a]-(old[4]-old[3][a]))>1e-12:
+                p['h']=float((end-pos[a])*w)
+        return result
+
+    def render(self,q,p,d,start,end,hit,lab):
+        # Only the cutter containing the stock entry can expose a deeper surface.
+        # Disjoint bounds guarantee its exit cannot be inside another cutter.
+        t = start.copy()
+        for j,(a,u,v,c,top,r) in enumerate(self.geometry(q)):
+            x,y = p[...,u]-c[u],p[...,v]-c[v]
+            A = d[...,u]**2+d[...,v]**2
+            B = x*d[...,u]+y*d[...,v]
+            C = x*x+y*y-r*r
+            D = B*B-A*C
+            parallel = A<1e-14
+            den = np.where(parallel,1.,A)
+            root = np.sqrt(np.maximum(0.,D))
+            wall = np.where(parallel,np.inf,(-B+root)/den)
+            da = d[...,a]
+            flat = abs(da)<1e-12
+            cap = np.where(flat,np.inf,(np.where(da>0,top,c[a])-p[...,a])/np.where(flat,1.,da))
+            z = p[...,a]+start*da
+            inside = hit & (z>=c[a]-1e-10) & (z<=top+1e-10) & (cap>start+1e-10)
+            inside &= np.where(parallel,C<0,(D>0)&(start>=(-B-root)/den-1e-10)&(start<wall))
+            t = np.where(inside,np.minimum(wall,cap),t)
+            lab = np.where(inside,4+2*j+(cap<wall),lab)
+        hit &= t<end-1e-9
+        lab = np.where(hit,lab,0).astype('uint8')
+        return hit,edge(lab),lab
+
 
 def edge(labels):
     e=np.zeros(labels.shape,bool);e[1:]|=labels[1:]!=labels[:-1];e[:,1:]|=labels[:,1:]!=labels[:,:-1];return e
@@ -120,6 +234,8 @@ class Observation:
         start=near.max(axis=2);end=far.min(axis=2);lab=near.argmax(axis=2)+1
         hit=(start<end)&~np.any(small&(abs(p)>extent),axis=2)
         if self.camera=='pinhole':hit &= start>0
+        if isinstance(self.adapter,ChannelStock):
+            return self.adapter.render(q,p,d,start,end,hit,lab)
         t=start.copy();A=d[...,0]**2+d[...,1]**2;parallel=A<1e-14;den=np.where(parallel,1.,A)
         for j,k in enumerate(range(2,len(q),3)):
             r,cx,cy=q[k:k+3];xx=p[:,:,0]-cx;yy=p[:,:,1]-cy;B=xx*d[...,0]+yy*d[...,1];C=xx*xx+yy*yy-r*r

@@ -1,5 +1,5 @@
 """GEAR 1.1: evidence-authorized continuous refinement and one-shot audited commit.
-Native host for a rectangular stock with vertical through bores. Structural alternatives
+Native host for a rectangular stock with vertical bores or mixed axial channels. Structural alternatives
 remain outside this host: no automatic topology edits or AI guesses are authorized.
 """
 from pathlib import Path
@@ -11,12 +11,12 @@ from solid09 import build
 from gei import Atom,weights
 from information import reduced
 from eac import Node,Ledger,rev,closure
-from evidence11 import BoxBores,Observation,ResidualFrame,Unsupported,metrics,SCALE,basis
+from evidence11 import BoxBores,ChannelStock,Observation,ResidualFrame,Unsupported,metrics,SCALE,basis
 
 def save(p,x):Path(p).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf8')
 
 def nodes(p):
-    return tuple(Node(f['id'],f['op'],tuple(sorted(f['p'].items())),() if j==0 else (p[j-1]['id'],)) for j,f in enumerate(p))
+    return tuple(Node(f['id'],f['op']+('_'+f['axis'] if f.get('axis','z')!='z' else ''),tuple(sorted(f['p'].items())),() if j==0 else (p[j-1]['id'],)) for j,f in enumerate(p))
 
 def verified_step(p,path):
     solid=build(p);cq.exporters.export(solid,str(path));shape=cq.importers.importStep(str(path)).val()
@@ -168,7 +168,10 @@ def run(scene_path,out,provider=None):
     base_nodes=nodes(original);db=Ledger(out/'transactions.sqlite',base_nodes);db.log(result='initial',revision=rev(base_nodes))
     result=original
     try:
-        model=BoxBores(original);q0=model.q.copy()
+        mixed=any(f.get('axis','z')!='z' for f in original)
+        model=ChannelStock(original) if mixed else BoxBores(original)
+        report['adapter']=type(model).__name__
+        q0=model.q.copy()
         items=[];group_split={};seen=set();digests=set()
         for v0 in scene['views']:
             v=dict(v0);g=str(v['group']);sp=v['split'];
@@ -194,6 +197,9 @@ def run(scene_path,out,provider=None):
         free=[k for k,f in enumerate(model.fields) if f not in locks and f.rsplit('.',1)[0] not in node_locks and f in allowed]
         dependent={original[0]['id']+'.z'}|{f['id']+'.'+k for f in original[1:] for k in ('z','h')}
         if locks&dependent or node_locks&{f['id'] for f in original[1:]}:free=[i for i in free if i!=1]
+        if mixed and (locks or node_locks or 'editable_fields' in scene):
+            # Face anchoring can move several dependent coordinates together.
+            free=[i for i in free if i>=2]
         report['permission']={'gauge':original[0]['id']+'.w','editable_candidates':[model.fields[k] for k in free],'protected_fields':[x for i,x in enumerate(model.fields) if i not in free],'camera_calibration':scene.get('camera_calibration','estimated'),'independent_fit_groups':independent_groups,'dependency_closure':closure(base_nodes,original[0]['id'])}
         fit=[Observation(x,model,256) for x in fi];baseline=metrics(fit,q0);report['fit_before']=baseline['views'];q=q0.copy();stock_free=[i for i in free if i<2];local_free=[i for i in free if i>=2]
         if projections=={'orthographic'}:
