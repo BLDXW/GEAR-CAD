@@ -96,7 +96,25 @@ def propose_edit(frame,model,q,R,route,provider=None):
              bbox=[[bb.xmin,bb.ymin,bb.zmin],[bb.xmax,bb.ymax,bb.zmax]],
              source_to_render_rotation=np.asarray(R).tolist(),projection_gauge='For orthographic, rotate source, then center bbox and normalize longest axis to one. Return edit in original SOURCE coordinates, not normalized image coordinates.',source=code[:24000],localized_evidence=route['localized_faces'][:6],localized_brep_faces=descriptions,continuous_rank=route.get('continuous_rank'),continuous_unexplained_fraction=route.get('continuous_unexplained_fraction'),views=[])
     images=[]
+    # Keep the optional repair prompt bounded: at most four fit photographs
+    # with their residual overlays. The deterministic judge still uses all
+    # fitting observations (see localized_edit and direct12.refine).
+    ranked=[]
     for i,(v,o) in enumerate(zip(frame.views,frame.observations)):
+        local=np.isin(o['lab'],legal)
+        residual=(o['mask']^o['observed'])|(o['observed_inner']&(dist(o['inner'])>2))
+        if v.depth_conf is not None:residual|=(v.depth_conf>.65)&(abs(o['depth_residual'])>.12)
+        zone=cv2.dilate(local.astype(np.uint8),np.ones((7,7),np.uint8))>0
+        rank=float((zone&residual).sum()/max(1,zone.sum()))+.1*float(zone.mean())
+        ranked.append((rank,i,o['group']))
+    chosen=[];seen=set()
+    for _,i,g in sorted(ranked,key=lambda a:(-a[0],a[1])):
+        if g not in seen:chosen.append(i);seen.add(g)
+        if len(chosen)>=4:break
+    if len(chosen)<min(4,len(ranked)):
+        chosen+= [i for _,i,_ in sorted(ranked,key=lambda a:(-a[0],a[1])) if i not in chosen][:4-len(chosen)]
+    for i in sorted(chosen):
+        v,o=frame.views[i],frame.observations[i]
         # Blue = missing occupancy, red = excess; green = observed edge mismatch.
         canvas=np.full((*v.mask.shape,3),245,np.uint8)
         canvas[o['observed']]=[180,180,180]

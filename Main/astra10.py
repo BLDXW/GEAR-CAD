@@ -148,13 +148,14 @@ class BoundedClient:
     """Local adapter at CRAFT's actual SDK boundary; no arbitrary code execution."""
     def __init__(self, raw, cfg):
         self.raw, self.cfg = raw, cfg
+        self.stage_prefix="craft"
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.chat_create))
         self.responses = SimpleNamespace(create=self.responses_create)
 
     def _call(self, method, response_api, data):
         cfg = self.cfg
-        stage = "craft_responses" if response_api else "craft_chat"
-        data = normalize(cfg, data, response_api=response_api)
+        stage = self.stage_prefix+("_responses" if response_api else "_chat")
+        data = normalize(cfg, data, response_api=response_api,preserve_requested=self.stage_prefix=="direct_execution_repair")
         begin_call(cfg, stage)
         start = time.monotonic()
         try:

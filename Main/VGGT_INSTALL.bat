@@ -8,5 +8,5 @@ set P=..\runtime\.venv\Scripts\python.exe
 pause
 exit /b
 :fail
-echo Run START.bat first and install torch and torchvision into .venv. See README.txt
+echo Check runtime and torch dependencies in README.md
 pause

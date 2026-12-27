@@ -3,7 +3,7 @@ from gear10 import main
 from direct12 import run, ParametricCAD
 from analysis13 import admit, analyze
 
-__version__ = "1.3.2"
+__version__ = "1.4.2"
 __all__ = ["run_scene", "main", "run", "admit", "analyze", "ParametricCAD", "__version__"]
 
 def run_scene(scene_path, out, provider=None, **options):

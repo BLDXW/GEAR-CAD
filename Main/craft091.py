@@ -1,4 +1,4 @@
-"""Optional CRAFT converter and worker. CLI delegates to GEAR-CAD 1.3.2."""
+"""Optional CRAFT converter and worker. CLI delegates to GEAR-CAD 1.4.2."""
 import argparse
 import ast
 import json

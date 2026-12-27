@@ -263,11 +263,33 @@ def admit(step=None,source=None):
             attempts.append(dict(stage='source_parameter_graph',parameter_count=len(m.fields)))
             if len(m.fields):return m,dict(status='source_parameterized',attempts=attempts)
         except Exception as exc:attempts.append(dict(stage='source_parameter_graph',reason=type(exc).__name__+': '+str(exc)[:180]))
+        if shape is not None:
+            # A frozen STEP is authoritative. A safe syntax repair may recover
+            # its exact source, but only a kernel-certified equal shape is admitted.
+            try:
+                from cadquery_safe import deterministic_execution_repair
+                repaired,repair=deterministic_execution_repair(source)
+                m=ParametricCAD(repaired)
+                if not certified_equal(shape,m.initial):raise ValueError('repaired source STEP mismatch')
+                attempts.append(dict(stage='deterministic_execution_repair',**repair,step_equivalent=True))
+                if m.fields:return m,dict(status='source_parameterized_after_execution_repair',attempts=attempts)
+            except Exception as exc:
+                attempts.append(dict(stage='deterministic_execution_repair',reason=type(exc).__name__+': '+str(exc)[:150]))
         if shape is None:
             # Interpreter can return valid geometry even if parameterization
-            # replay/check fails. Analyze the admitted original before denying.
-            from cadquery_safe import GeometryInterpreter
-            shape=valid(GeometryInterpreter().run(source))
+            # replay/check fails. Only canonicalize explicit syntax conventions
+            # when this original source fails; never substitute a provided STEP.
+            from cadquery_safe import GeometryInterpreter,deterministic_execution_repair
+            try:shape=valid(GeometryInterpreter().run(source))
+            except Exception as original:
+                repaired,repair=deterministic_execution_repair(source)
+                attempts.append(dict(stage='deterministic_execution_repair',original_error=type(original).__name__,**repair))
+                shape=valid(GeometryInterpreter().run(repaired))
+                try:
+                    m=ParametricCAD(repaired)
+                    if not certified_equal(shape,m.initial):raise ValueError('repaired source replay mismatch')
+                    if m.fields:return m,dict(status='source_parameterized_after_execution_repair',attempts=attempts)
+                except Exception as exc:attempts.append(dict(stage='repaired_parameter_graph',reason=type(exc).__name__+': '+str(exc)[:150]))
     if shape is None:raise ValueError('No valid initial solid')
     try:m,info=infer_exact(shape)
     except Exception as exc:m=None;info=dict(status='inverse_geometry_unavailable',reason=type(exc).__name__+': '+str(exc)[:180])
@@ -275,13 +297,13 @@ def admit(step=None,source=None):
     if m is not None:return m,dict(status='exact_reparameterized',attempts=attempts)
     return FixedBRep(shape),dict(status='pose_and_analysis_only',attempts=attempts)
 
-def legacy_plan_source(plan, *, shape=None, return_model=False):
+def legacy_plan_source(plan,*,shape=None,return_model=False):
     """Convert original ordered GEAR features to a common parameterized host.
     Detect certified stock-through and tangent slot dependencies. On any
     geometric mismatch retry unlinked replay, then leave the original STEP.
     """
     from solid09 import build
-    if shape is None:shape=build(plan)
+    shape=build(plan) if shape is None else shape
     def compile_plan(link):
         lines=['import cadquery as cq'];mapping={};aliases={}
         def var(i,k):return f'f{i}_{k}'

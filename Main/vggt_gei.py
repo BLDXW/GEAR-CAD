@@ -1,5 +1,7 @@
 """VGGT-1B -> fit-only GEI observations. No audit frames here."""
 import argparse, hashlib, json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 import numpy as np
 from gei import Atom,bootstrap
@@ -24,24 +26,38 @@ def prepare(paths):
             maps.append([[a/w,0,x+(a/w-1)/2],[0,b/h,y+(b/h-1)/2],[0,0,1]])
     return np.stack(images),np.array(boxes),np.array(maps)
 
+_prediction_session=ContextVar("gear_vggt_session",default=None)
+
+@contextmanager
+def inference_session():
+    """Reuse one checked model during a single multi-batch registration."""
+    token=_prediction_session.set({})
+    try:yield
+    finally:_prediction_session.reset(token)
+
 def predict(images,path,device):
     import torch
     from vggt.models.vggt import VGGT
     from vggt.utils.pose_enc import pose_encoding_to_extri_intri
-    if not path.exists():
-        path.parent.mkdir(parents=True,exist_ok=True)
-        torch.hub.download_url_to_file(URL,str(path),hash_prefix=SHA)
-    with path.open('rb') as f:
-        if hashlib.file_digest(f,'sha256').hexdigest()!=SHA:
-            raise ValueError('Expected official facebook/VGGT-1B model.pt. Check file integrity.')
     if device=='auto': device='cuda' if torch.cuda.is_available() else 'cpu'
-    print('Inference device:',device,flush=True)
-    state=torch.load(path,map_location='cpu',weights_only=True,mmap=True)
-    model=VGGT(enable_point=False,enable_track=False)
-    state={k:v for k,v in state.items() if not k.startswith(('point_head.','track_head.'))}
-    model.load_state_dict(state,strict=True,assign=True)
-    del state
-    model.eval().to(device)
+    session=_prediction_session.get()
+    key=(str(path.resolve()),device)
+    model=session.get(key) if session is not None else None
+    if model is None:
+        if not path.exists():
+            path.parent.mkdir(parents=True,exist_ok=True)
+            torch.hub.download_url_to_file(URL,str(path),hash_prefix=SHA)
+        with path.open('rb') as f:
+            if hashlib.file_digest(f,'sha256').hexdigest()!=SHA:
+                raise ValueError('Expected official facebook/VGGT-1B model.pt. Check file integrity.')
+        print('Inference device:',device,flush=True)
+        state=torch.load(path,map_location='cpu',weights_only=True,mmap=True)
+        model=VGGT(enable_point=False,enable_track=False)
+        state={k:v for k,v in state.items() if not k.startswith(('point_head.','track_head.'))}
+        model.load_state_dict(state,strict=True,assign=True)
+        del state
+        model.eval().to(device)
+        if session is not None:session[key]=model
     x=torch.from_numpy(images).permute(0,3,1,2).float().div_(255).to(device)
     with torch.inference_mode():
         with torch.autocast('cuda',enabled=device=='cuda',

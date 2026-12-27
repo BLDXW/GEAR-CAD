@@ -1,4 +1,15 @@
 """BenchCAD106 single-case entry point. Default is offline preflight only."""
+# Resolve the release before importing any version-specific modules.
+if __name__ == "__main__":
+    import os, sys
+    from pathlib import Path
+    release = os.environ.get("GEAR_VERSION", "1.4.2")
+    if release == "1.3.2":
+        script = Path(__file__).resolve().parents[1] / "baseline132" / Path(__file__).name
+        os.execv(sys.executable, [sys.executable, "-X", "utf8", str(script), *sys.argv[1:]])
+    if release != "1.4.2":
+        raise SystemExit("GEAR_VERSION must be 1.4.2 or 1.3.2")
+
 import argparse
 import importlib.util
 import json

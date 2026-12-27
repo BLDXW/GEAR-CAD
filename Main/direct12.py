@@ -1,4 +1,4 @@
-"""Native generator-independent CadQuery parameter host (GEAR 1.3.2 research preview).
+"""Native generator-independent CadQuery parameter host (GEAR 1.2 research preview).
 All execution goes through the geometry-only interpreter; numeric edits are AST
 substitutions, not code generation. Observations never include reference STEP.
 """
@@ -25,10 +25,28 @@ class GeometryMesh(np.ndarray):
         if len(obj.face_ids)!=len(obj):raise ValueError('face label count mismatch')
         obj.face_ids.setflags(write=False);obj.setflags(write=False)
         obj.content_digest=hashlib.blake2b(np.asarray(obj).tobytes()+obj.face_ids.tobytes(),digest_size=16).digest()
+        obj._posed_cache=collections.OrderedDict()
         return obj
     def __array_finalize__(self,obj):
         # An arithmetic/slicing result is no longer the original attributed mesh.
-        self.face_ids=None;self.content_digest=None
+        self.face_ids=None;self.content_digest=None;self._posed_cache=None
+
+def posed_triangles(tris,R,orthographic=False):
+    """Reuse the camera-independent pose transform across all views.
+    The original attributed mesh is immutable; arbitrary mutable arrays
+    never enter this cache. Two poses per mesh bound retained memory.
+    """
+    cache=getattr(tris,'_posed_cache',None)
+    R=np.asarray(R,float)
+    key=(bool(orthographic),R.tobytes())
+    if cache is not None and key in cache and not tris.flags.writeable:
+        cache.move_to_end(key);return cache[key]
+    a=np.asarray(tris)@R.T
+    if orthographic:a=normalized(a)
+    if cache is not None and not tris.flags.writeable:
+        a.setflags(write=False);cache[key]=a
+        while len(cache)>2:cache.popitem(last=False)
+    return a
 
 def mesh(body):
     groups=[face_mesh(f) for f in body.Faces()]
@@ -171,7 +189,7 @@ class ParametricCAD:
             self.dag.append(dict(id=node_id(n),operation=n.func.attr,upstream_calls=sorted(set(immediate)),
                 named_inputs=sorted(referenced),parameter_ids=[f[0] for f in self.fields if f[0] in referenced or any(key(x)==f[1] for x in ast.walk(n) if hasattr(x,'lineno'))]))
         self.dag.sort(key=lambda x:x['id'])
-        self.q=np.zeros(len(self.fields))
+        self.q=np.zeros(len(self.fields));self._dimension_limits={}
         self.initial=valid(GeometryInterpreter().run(source));self.sig=topology(self.initial)
         bb=self.initial.BoundingBox();self.characteristic=max(bb.xlen,bb.ylen,bb.zlen)
         same=self.build(self.q)
@@ -181,7 +199,9 @@ class ParametricCAD:
         self._baseline_certified=True
     def code(self,q):
         q=np.asarray(q,float)
-        if q.shape!=self.q.shape or not np.isfinite(q).all() or np.any(abs(q)>.8):raise ValueError('Dimension trust region exceeded')
+        if q.shape!=self.q.shape or not np.isfinite(q).all():raise ValueError('Dimension trust region exceeded')
+        limits=np.array([.8 if self.kinds.get(k)=='coordinate' else self._dimension_limits.get(k,.8) for _,k,_ in self.fields])
+        if np.any(abs(q)>limits+1e-12):raise ValueError('Dimension trust region exceeded')
         vals={k:(v+self.characteristic*.15*float(t) if self.kinds.get(k)=='coordinate' else v*math.exp(float(t))) for (_,k,v),t in zip(self.fields,q) if abs(t)>1e-14}
         class Edit(ast.NodeTransformer):
             def visit_Constant(self,n):
@@ -309,7 +329,8 @@ class View:
                 except Exception as exc:self.depth_obs=None;self.depth_conf=None;self.depth_reason=type(exc).__name__+': '+str(exc)[:120]
         self._mask_filtered=cv2.GaussianBlur(self.mask.astype(np.float32),(5,5),1.)
         self._inner_filtered=cv2.GaussianBlur(self.inner.astype(np.float32),(9,9),1.8)
-        self._edge_weight=min(3.,.65*math.sqrt(self.mask.size/max(20,9*int(self.inner.sum())))) if self.inner.sum()>=5 else 0.
+        self._inner_count=int(self.inner.sum());self._inner_dt=dist(self.inner) if self._inner_count>=5 else None
+        self._edge_weight=min(3.,.65*math.sqrt(self.mask.size/max(20,9*self._inner_count))) if self._inner_count>=5 else 0.
     def _key(self,tris,R,v):
         label=getattr(tris,'face_ids',None);digest=getattr(tris,'content_digest',None)
         if digest is None:
@@ -322,15 +343,14 @@ class View:
             self.cache_hits+=1;self._cache.move_to_end(key);return self._cache[key]
         faces=getattr(tris,'face_ids',None)
         if faces is not None and len(faces)!=len(tris):faces=None
-        a=np.asarray(tris)@R.T
-        if v.get('projection','pinhole')=='orthographic':a=normalized(a)
+        a=posed_triangles(tris,R,v.get('projection','pinhole')=='orthographic')
         im,ids,depth=render_evidence(a,v,triangle_faces=faces,return_depth=True);self.renders+=1
         m=im>0;e=edge(m);inner=(cv2.Canny(im,35,90)>0)&cv2.erode(m.astype('uint8'),np.ones((5,5),np.uint8)).astype(bool)
         union=(m|self.mask).sum();iou=float((m&self.mask).sum()/max(union,1))
         p=min(self.mask.shape);outline=(self.dt[e].mean() if e.any() else p)+ (dist(e)[self.outline].mean() if self.outline.any() else p)
         interior=0.
-        if self.inner.sum()>=5:
-            interior=min(1.,(dist(self.inner)[inner].mean()+dist(inner)[self.inner].mean())/(2*max(1.,.05*p))) if inner.sum()>=5 else 1.
+        if self._inner_count>=5:
+            interior=min(1.,(self._inner_dt[inner].mean()+dist(inner)[self.inner].mean())/(2*max(1.,.05*p))) if inner.sum()>=5 else 1.
         guard=float(1-iou+.25*outline/p+.15*interior)
         # Register the relative depth offset exactly once on the admitted
         # baseline, not independently for each candidate. This is a gauge
@@ -343,8 +363,11 @@ class View:
         if self.depth_obs is not None:
             good=(self.depth_conf>0)&m&(depth>1e-8)
             dres[good]=np.tanh((np.log(depth[good]/self.depth_obs[good])-float(self.depth_bias or 0))/self.depth_norm)*np.sqrt(self.depth_conf[good])
+            missing=(self.depth_conf>0)&self.mask&~good
+            dres[missing]=(1. if self.depth_reason=='metric' else .6)*np.sqrt(self.depth_conf[missing])
         residual=self.channels(m,inner,dres)
         state=dict(mask=m,inner=inner,ids=ids,depth=depth,depth_residual=dres,residual=residual,
+                   silhouette_loss=float(1-iou+.25*outline/p),interior_loss=float(interior),
                    guard=guard,merit=float(.65*guard+.35*(residual@residual)))
         for item in state.values():
             if isinstance(item,np.ndarray):item.setflags(write=False)
@@ -367,11 +390,21 @@ class View:
                     relative_depth_bias=self.depth_bias,depth_normalizer=self.depth_norm)
 
 
-def fit_gate(before,after,eps=.001,delta=.01,weights=None):
-    return bool(np.average(before,weights=weights)-np.average(after,weights=weights)>eps and np.max(np.asarray(after)-before)<=delta)
+def fit_gate(before,after,eps=.001,delta=.01,weights=None,groups=None):
+    gain=np.asarray(before)-np.asarray(after)
+    average=float(np.average(gain,weights=weights))
+    if gain.min()<-delta:return False
+    if average>eps:return True
+    # Dense observations: a local feature can improve in two genuinely
+    # responsive groups while the remaining views are neutral. Keep a
+    # positive global gain and a stricter per-view non-regression limit.
+    # No relaxed acceptance in the original sparse-view protocol.
+    if groups is None or len(groups)<=8:return False
+    supported=[g for g in groups if np.max(gain[g])>eps and np.min(gain[g])>=-min(delta,.004)]
+    return bool(len(supported)>=2 and gain.min()>=-min(delta,.004) and average>2*eps/len(groups))
 
-def gate(before,after,audit_before,audit_after,eps=.001,delta=.01,weights=None):
-    return bool(fit_gate(before,after,eps,delta,weights=weights) and np.max(np.asarray(audit_after)-audit_before)<=delta and np.mean(audit_after)<=np.mean(audit_before)+eps)
+def gate(before,after,audit_before,audit_after,eps=.001,delta=.01,weights=None,groups=None):
+    return bool(fit_gate(before,after,eps,delta,weights=weights,groups=groups) and np.max(np.asarray(audit_after)-audit_before)<=delta and np.mean(audit_after)<=np.mean(audit_before)+eps)
 
 def observable(J,nuisance,tol=.015):
     """Legacy mathematical test interface; share nuisance projection."""
@@ -381,10 +414,203 @@ def observable(J,nuisance,tol=.015):
     keep=s>max(tol,(s[0]*.015 if len(s) else 0))
     return J,U[:,keep],s[keep],V[keep],s
 
-def refine(model,items,*,trusted=False,iterations=3,structural_candidate=None,preanalysis=None,allow_reparam=True,return_proposal=False,max_seconds=180,structural_ai=False,structural_provider=None,view_cache=None,initial_mesh=None,pose=True):
-    from observation13 import EvidenceFrame,scores
+def pose_geometry_difference(shape,A,B):
+    """B-Rep symmetric difference in a common original scale; visible
+    similarity alone is not a proof of physical rotational symmetry."""
+    import cadquery as cq
+    try:
+        Q=np.asarray(A).T@np.asarray(B);w=Rotation.from_matrix(Q).as_rotvec();angle=np.linalg.norm(w)
+        if angle<1e-8:return 0.
+        c=shape.BoundingBox().center
+        moved=shape.rotate(c,c+cq.Vector(*(w/angle)),math.degrees(angle))
+        # Rotation about an arbitrary center only matters by translation;
+        # use the actual bbox center, same as export.
+        return float((shape.cut(moved).Volume()+moved.cut(shape).Volume())/max(shape.Volume(),1e-12))
+    except Exception:return None
+
+def solve_pose_hypotheses(model,fit,fit_items,groups,weights,tri,start,deadline,*,iterations,max_seconds):
+    from observation13 import scores,transition_evidence,pose_change_authorized
+    mean=lambda a:float(np.average(a,weights=weights))
+    ident=np.eye(3);rows=[];events=[]
+    for i,R in enumerate(rotations()):
+        if time.monotonic()>=deadline:break
+        b=scores(fit,tri,R);rows.append(dict(index=i,R=R,coarse=b,q=model.q.copy(),scores=b.copy()))
+    if not rows:return model.q.copy(),ident,True,[{'stage':'orientation_search','evaluated':0,'planned':24}]
+    if not any(np.allclose(x['R'],ident) for x in rows):
+        rows.append(dict(index=-1,R=ident,coarse=start,q=model.q.copy(),scores=start.copy()))
+    ranked=sorted(rows,key=lambda x:(mean(x['coarse']),x['index']))
+    identity=next(x for x in rows if np.allclose(x['R'],ident))
+    search_complete=len([x for x in rows if x['index']>=0])==24
+    # Keep original and a small beam of distinct promising discrete
+    # hypotheses. Do not spend the entire solver budget on the orientation.
+    retained=[identity]
+    top=[];pairs={}
+    def diff(a,b):
+        key=tuple(sorted((a['index'],b['index'])))
+        if key not in pairs:pairs[key]=pose_geometry_difference(model.initial,a['R'],b['R'])
+        return pairs[key]
+    near_margin=max(.004,.04*max(mean(ranked[0]['coarse']),.02))
+    for x in ranked[:8]:
+        if time.monotonic()>=deadline:break
+        if mean(x['coarse'])>mean(ranked[0]['coarse'])+max(.025,3*near_margin):break
+        # If geometry is truly symmetric relative to a retained hypothesis,
+        # the orientation adds no distinct model; prefer the original pose.
+        same=any((d:=diff(x,y)) is not None and d<.001 for y in retained)
+        if not same:
+            retained.append(x);top.append(x)
+        if len(retained)>=3:break
+    # Equal short optimization probes use the same numeric engine on fitting
+    # views only. Audit is NOT evaluated here. Branch scores are used only if
+    # comparable probes finished; otherwise use coarse scores for all.
+    probe_budget=min(.20*max_seconds,max(0.,deadline-time.monotonic()-max(5.,.40*max_seconds)))
+    each=min(18.,probe_budget/max(len(retained),1))
+    probe_ok=bool(iterations>0 and len(model.q) and len(retained)>1 and each>=4.)
+    branch_results=[]
+    if probe_ok:
+        for x in retained:
+            if time.monotonic()+each>deadline:probe_ok=False;break
+            try:
+                q,R,r=refine(model,fit_items,trusted=True,iterations=1,allow_reparam=False,
+                    return_proposal=True,max_seconds=each,view_cache={i:v for i,v in enumerate(fit)},initial_mesh=tri,
+                    _pose_seed=x['R'],_branch_probe=True)
+                t=mesh(model.build(q));sc=scores(fit,t,x['R'])
+                branch_results.append((x,q,sc,t,r))
+                if r.get('time_budget_reached') or not r.get('numeric_solver_called'):probe_ok=False
+            except Exception:probe_ok=False
+    if probe_ok and len(branch_results)==len(retained):
+        for x,q,sc,t,r in branch_results:
+            if mean(sc)<mean(x['coarse']):x.update(q=q,scores=sc)
+    ordered=sorted(retained,key=lambda x:(mean(x['scores']),0 if x is identity else 1,x['index']))
+    chosen=identity;ambiguous=not search_complete;decision=[]
+    for x in ordered:
+        if time.monotonic()>=deadline:ambiguous=True;break
+        if x is identity:break
+        if not fit_gate(start,x['scores'],weights=weights):continue
+        angle=float(np.degrees(np.linalg.norm(Rotation.from_matrix(x['R']).as_rotvec())))
+        # Pose contrast at the SAME profiled geometry, not dimensions vs
+        # orientation confounded in one number.
+        t=mesh(model.build(x['q'])) if np.any(x['q']!=model.q) else tri
+        ev=transition_evidence(fit,groups,t,ident,t,x['R'],trusted=True)
+        competing=[]
+        for y in retained:
+            if y is x or mean(y['scores'])-mean(x['scores'])>near_margin:continue
+            separation=diff(x,y)
+            if separation is None or separation>=.001:
+                yt=mesh(model.build(y['q'])) if np.any(y['q']!=model.q) else tri
+                contrast=transition_evidence(fit,groups,yt,y['R'],t,x['R'],trusted=True)
+                a2=float(np.degrees(np.linalg.norm(Rotation.from_matrix(x['R']@y['R'].T).as_rotvec())))
+                ok,_=pose_change_authorized(contrast,a2,ambiguous=True)
+                if not ok:competing.append(dict(index=y['index'],geometry_difference=separation,score_gap=mean(y['scores'])-mean(x['scores'])))
+        amb=bool(competing)
+        ok,reason=pose_change_authorized(ev,angle,ambiguous=amb)
+        if amb and any(y['index']==identity['index'] for y in competing):ok=False;reason='original_pose_not_distinguished'
+        decision.append(dict(index=x['index'],angle_deg=angle,accepted=bool(ok),reason=reason,evidence=ev,competing=competing))
+        if ok:chosen=x;ambiguous|=amb;break
+        ambiguous=True
+    events.append(dict(stage='orientation_search',evaluated=len([x for x in rows if x['index']>=0]),planned=24,
+        beam=[dict(index=x['index'],coarse_scores=x['coarse'].tolist(),profiled_scores=x['scores'].tolist(),profiled_parameters=x['q'].tolist()) for x in retained],
+        probe_used=bool(probe_ok and len(branch_results)==len(retained)),
+        coarse_hypotheses=[dict(index=x['index'],scores=x['coarse'].tolist(),rotation=x['R'].tolist()) for x in ranked]))
+    events.append(dict(stage='orientation',accepted=chosen is not identity,chosen_index=chosen['index'],ambiguous=bool(ambiguous),decision=decision))
+    return chosen['q'].copy(),chosen['R'].copy(),ambiguous,events
+
+def profile_coordinate(model,q,R,frame,active,J,V,attrs,deadline,*,trusted,pose_ambiguous,visited=None):
+    """Bounded approximate conditional profile. Probe actual CAD geometry;
+    reoptimize companion directions ONLY inside the already authorized span.
+    No audit or reference geometry accessed, no structural edits.
+    """
+    from observation13 import transition_evidence,profile_identifiability,scores
+    from scipy.linalg import null_space
+    if not active or not hasattr(model,'_dimension_limits'):return None,dict(reason='no_profile_coordinates')
+    baseline=frame.scores;tri=frame.tris;w=frame.weights;groups=frame.groups
+    mean=lambda a:float(np.average(a,weights=w))
+    strength=[];visited=set() if visited is None else visited
+    # Favor local, residual-aligned weak directions (including one-view
+    # candidates). A derivative-free scan may discover a nonlinear response.
+    for i,(j,a) in enumerate(zip(active,attrs)):
+        kind=model.kinds.get(model.fields[j][1],'dimension')
+        if kind=='coordinate':continue
+        from observation13 import group_fraction
+        ge=a.get('group_energy',[]);weak=sum(x>=group_fraction(len(groups)) for x in ge)<2
+        local=a.get('local_evidence_any',a.get('local_evidence',0.))
+        strength.append((model.fields[j][0] in visited,-(local+abs(a.get('total_gradient',0.)))* (2. if weak else 1.),i,j))
+    if not strength:return None,dict(reason='no_dimension_for_profile')
+    trials=[]
+    for _,__,i,j in sorted(strength)[:2]:
+        if time.monotonic()>=deadline:break
+        name,key,_=model.fields[j];visited.add(name);old_limit=model._dimension_limits.get(key,.8)
+        # Allow exploratory wider dimension hypotheses after topology checks.
+        # The normal solver retains .8 unless a supported profile commits.
+        model._dimension_limits[key]=2.4
+        B=np.empty((len(active),0))
+        if len(V):
+            C=null_space(np.asarray(V[:,i],float)[None,:]) if np.linalg.norm(V[:,i])>1e-9 else np.eye(len(V))
+            B=V.T@C
+        A=J@B if B.size else np.empty((len(frame.residual),0))
+        # Solve only the local frozen linear profile of nuisance companions;
+        # evaluate the reoptimized geometry exactly before accepting.
+        def probe(offset):
+            x=q.copy();x[j]+=offset
+            if abs(x[j])>2.4:return None
+            try:
+                g=model.build(x);t=mesh(g);sc=scores(frame.views,t,R)
+                if A.size:
+                    rhs=frame.vector(t,R)
+                    coeff=-np.linalg.solve(A.T@A+.025**2*np.eye(A.shape[1]),A.T@rhs)
+                    comp=B@coeff;comp[i]=0.;comp*=min(1,.08/max(np.max(abs(comp)),1e-12))
+                    y=x.copy();y[active]+=comp;y[j]=x[j]
+                    try:
+                        gy=model.build(y);ty=mesh(gy);sy=scores(frame.views,ty,R)
+                        if fit_gate(sc,sy,eps=.0002,delta=.004,weights=w,groups=groups):x,g,t,sc=y,gy,ty,sy
+                    except (ValueError,Unsupported,RuntimeError):pass
+                return dict(offset=float(offset),cost=mean(sc),scores=sc,q=x,tri=t,geometry=g)
+            except (ValueError,Unsupported,RuntimeError,np.linalg.LinAlgError):return None
+        values=[dict(offset=0.,cost=mean(baseline),scores=baseline,q=q.copy(),tri=tri,geometry=frame.shape)]
+        try:
+            for d in (-.14,.14,-.32,.32,-.70,.70,-1.2,1.2):
+                if time.monotonic()>=deadline:break
+                a=probe(d)
+                if a is not None:values.append(a)
+            assessment=profile_identifiability(values)
+            rec=dict(field=name,coordinate_kind='log_dimension',conditional_rank=int(B.shape[1]),samples=[dict(offset=x['offset'],cost=x['cost']) for x in sorted(values,key=lambda x:x['offset'])],**assessment)
+            best=None
+            # Full-range profile estimates identifiability; bounded trust
+            # step commits only after actual per-view support/contradiction.
+            for x in sorted(values,key=lambda x:x['cost']):
+                if abs(x['offset'])<1e-12 or abs(x['offset'])>.33 or assessment.get('best') is None or x['offset']*assessment['best']<=0:continue
+                if not fit_gate(baseline,x['scores'],eps=.001,delta=.006,weights=w,groups=groups):continue
+                evidence=transition_evidence(frame.views,groups,tri,R,x['tri'],R,trusted=trusted)
+                if evidence['oppose_groups']:continue
+                positive=[k for k,g in enumerate(groups) if any(baseline[l]-x['scores'][l]>.0008 for l in g)]
+                multi=len(positive)>=2
+                metric=bool(trusted and not pose_ambiguous and evidence['metric_groups'])
+                # A single edge-bearing view may support an identified local
+                # dimension only with a bracketed profile and strong local
+                # spatial evidence; other views are neutral, not negative.
+                isolated_edge=bool(trusted and not pose_ambiguous and assessment['status']=='bounded_minimum'
+                     and len(positive)==1 and evidence['inner_groups'] and
+                     all(z['status'] in ('not_sensitive','weak','supports') for z in evidence['views']))
+                if assessment['status'] in ('bounded_minimum','direction_only') and (multi or metric or isolated_edge):
+                    best=x;rec.update(authorized=True,accepted_offset=x['offset'],evidence=evidence,
+                        authority='multi_view_finite' if multi else 'calibrated_metric_depth' if metric else 'bounded_single_view_edge')
+                    break
+            rec.setdefault('authorized',False);trials.append(rec)
+            if best is not None:
+                # Only the validated field extends its source trust interval.
+                model._dimension_limits[key]=max(old_limit,abs(float(best['q'][j]))+.035)
+                return best,dict(trials=trials,accepted=True)
+        finally:
+            if not trials or not trials[-1].get('authorized'):model._dimension_limits[key]=old_limit
+    return None,dict(trials=trials,accepted=False,reason='no_identified_supported_profile')
+
+def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_candidate=None,preanalysis=None,allow_reparam=True,return_proposal=False,max_seconds=180,structural_ai=False,structural_provider=None,view_cache=None,initial_mesh=None,_pose_seed=None,_branch_probe=False):
+    from observation13 import EvidenceFrame,scores,transition_evidence,profile_identifiability,protected_feature_conflicts,pose_change_authorized
     from analysis13 import FaceTracker
-    deadline=time.monotonic()+max(1.,float(max_seconds));timed_out=lambda:time.monotonic()>=deadline
+    adaptive=iterations is None
+    if iterations is None:iterations=min(12,max(8,6+int(math.ceil(len(model.q)/12))))
+    deadline=time.monotonic()+max(1.,float(max_seconds));search_deadline=deadline-(min(8.,max_seconds*.06) if adaptive else 0.)
+    timed_out=lambda:time.monotonic()>=search_deadline
+    convergence='iteration_limit';stagnant=0;trust_radius=.12;profile_visited=set()
     view_cache={} if view_cache is None else view_cache;fit=[];audit=[];audit_invalid=False
     for i,v in enumerate(items):
         if v['split']=='fit':
@@ -401,7 +627,9 @@ def refine(model,items,*,trusted=False,iterations=3,structural_candidate=None,pr
     # Duplicate view directions do not constitute independent evidence.
     def axis(v):
         return basis(v.v['front'])[2] if ortho_mode else np.asarray(v.v['R'])[2]
-    audit_independent=bool(audit) and not audit_invalid and not any(axis(a)@axis(b)>math.cos(math.radians(5)) for a in fit for b in audit)
+    independent_audit=[i for i,a in enumerate(audit) if not any(axis(a)@axis(b)>math.cos(math.radians(5)) for b in fit)]
+    audit_independent=bool(independent_audit) and not audit_invalid
+    if len(fit)+len(audit)<=4:audit_independent=audit_independent and len(independent_audit)==len(audit)
     # Evidence from near-duplicate fitting views shares a single weight;
     # independent confidence is optional and defaults to one, not inferred
     # from the CAD prediction. Audit is separate from candidate fitting.
@@ -415,34 +643,30 @@ def refine(model,items,*,trusted=False,iterations=3,structural_candidate=None,pr
         for j in g:weights[j]=float(fit[j].v.get('confidence',1.))/len(g)
     if not np.isfinite(weights).all() or np.any(weights<=0) or np.any(weights>1):raise ValueError('invalid view confidence')
     weights/=weights.sum()
-    fg=lambda before,after,**kw:fit_gate(before,after,weights=weights,**kw)
+    fg=lambda before,after,**kw:fit_gate(before,after,weights=weights,groups=groups,**kw)
     mean=lambda score:float(np.average(score,weights=weights))
     commit_authorized=audit_independent and len(groups)>=2
     q=model.q.copy();current_geometry=model.initial;tris=mesh(current_geometry) if initial_mesh is None else initial_mesh;baseline_mesh=tris
     tracker=FaceTracker(model.initial,preanalysis.get('geometry') if preanalysis else None)
     R=np.eye(3);pose_ambiguous=False
-    start=scores(fit,tris,R);events=[]
+    start=scores(fit,tris,R);events=[dict(stage='view_policy',fit_views=len(fit),audit_views=len(audit),independent_audit_views=len(independent_audit),all_fit_views_used=True)]
     if preanalysis is not None:events.append({'stage':'analysis','valid_views':preanalysis.get('valid_views'),'requested_views':preanalysis.get('requested_views'),'shared_observation_channels':True})
     if not commit_authorized:events.append({'stage':'audit_authority','reason':'No independent audit or insufficient fit directions; candidate analysis permitted, commit prohibited'})
-    if pose and ortho_mode and trusted and float(np.mean(start))>.002 and (commit_authorized or len(q)):
-        pool=[]
-        for i,rr in enumerate(rotations()):
-            if timed_out():break
-            pool.append((mean(scores(fit,tris,rr)),i,rr))
-        ranked=sorted(pool,key=lambda x:(x[0],x[1]))
-        events.append({'stage':'orientation_search','evaluated':len(ranked),'planned':24})
-        best=ranked[0][2] if ranked else R;b=scores(fit,tris,best)
-        if len(ranked)>1 and ranked[1][0]-ranked[0][0]<.002:
-            other=ranked[1][2];disagreement=[]
-            for v in fit:
-                a=v.predict(tris,best)[0];z=v.predict(tris,other)[0]
-                disagreement.append(float((a^z).sum()/max((a|z).sum(),1)))
-            pose_ambiguous=float(np.mean(disagreement))>.02
-        if len(ranked)<24:pose_ambiguous=True
-        if fg(start,b):R=best;events.append({'stage':'orientation','accepted':True})
-        else:events.append({'stage':'orientation','accepted':False})
-        # Keep the selected discrete pose as a separate SE(3) variable. Small
-        # continuous rotation steps depend only on fit. The audit is evaluated once at the end.
+    if _pose_seed is not None:
+        R=np.asarray(_pose_seed,float).copy()
+    elif pose and ortho_mode and trusted and float(np.mean(start))>.002 and (commit_authorized or len(q)):
+        # P1: shared numeric host probes several retained discrete poses,
+        # and only fitting observations arbitrate them.
+        fit_items=[v for v in items if v['split']=='fit']
+        pose_deadline=min(search_deadline,time.monotonic()+max(8.,.43*max_seconds)) if adaptive else search_deadline
+        q,R,pose_ambiguous,pose_events=solve_pose_hypotheses(model,fit,fit_items,groups,weights,tris,start,pose_deadline,iterations=iterations,max_seconds=max_seconds)
+        events.extend(pose_events)
+        if np.any(q!=model.q):
+            current_geometry=model.build(q);tris=mesh(current_geometry)
+            tracker.update(current_geometry)
+            events.append(dict(stage='pose_profile',accepted=True,changed_fields=int(np.count_nonzero(q-model.q))))
+        # Minor pose adjustments remain inside the selected hypothesis; do
+        # not consume audit data or turn uncertain major rotation into a flip.
         for angle in (3.,1.):
             if timed_out():break
             b=scores(fit,tris,R);pool=[]
@@ -451,16 +675,17 @@ def refine(model,items,*,trusted=False,iterations=3,structural_candidate=None,pr
                     rr=Rotation.from_rotvec(ax*math.radians(angle)*sign).as_matrix()@R
                     pool.append((mean(scores(fit,tris,rr)),rr))
             rr=min(pool,key=lambda x:x[0])[1]
-            if fg(b,scores(fit,tris,rr)):R=rr
+            if fit_gate(b,scores(fit,tris,rr),weights=weights):R=rr
     # Estimated pinhole camera modes are nuisance variables. Project them out
     # instead of either moving the camera or disabling all shape refinement.
     if not trusted and ortho_mode:
         iterations=0;events.append({'stage':'permissions','reason':'untrusted orthographic calibration'})
-    def nuisance_camera(t,r):
-        if trusted or ortho_mode:return []
+    def nuisance_camera(t,r,frame):
+        if trusted or ortho_mode:return {}
         xyz=t.reshape(-1,3);ctr=(xyz.min(0)+xyz.max(0))/2;size=float(np.ptp(xyz,axis=0).max())
-        h=.012;result=[]
+        h=.012;result={}
         for i,v in enumerate(fit):
+            result[i]=[]
             cam=v.v;R0=np.asarray(cam['R'],float);t0=np.asarray(cam['t'],float);K0=np.asarray(cam['K'],float)
             for k in range(7):
                 def pert(sign):
@@ -472,7 +697,8 @@ def refine(model,items,*,trusted=False,iterations=3,structural_candidate=None,pr
                     else:
                         K=K0.copy();K[0,0]*=math.exp(d);K[1,1]*=math.exp(d);v1['K']=K
                     return v.residual(t,r,v1)
-                col=np.zeros(3*sum(x.mask.size for x in fit));offset=3*sum(x.mask.size for x in fit[:i]);col[offset:offset+3*v.mask.size]=(pert(1)-pert(-1))*math.sqrt(weights[i])/(2*h);result.append(col)
+                col=(pert(1)-pert(-1))*math.sqrt(weights[i])/(2*h)
+                result[i].append(col*frame.scale[frame.slices[i]])
         return result
     frame=None;frame_key=None
     def frame_for(shape,tri,rotation,tracks):
@@ -485,17 +711,27 @@ def refine(model,items,*,trusted=False,iterations=3,structural_candidate=None,pr
     tried=set();salience={}
     if not len(q):events.append({'stage':'parameterization','reason':'no certified editable coordinates; pose and observation analysis remain active'})
     for i in range(iterations):
-        if timed_out():events.append({'stage':'budget','reason':'numeric time budget exhausted'});break
-        if not len(q):break
+        if timed_out():convergence='budget_exhausted';events.append({'stage':'budget','reason':'numeric time budget exhausted'});break
+        if not len(q):convergence='no_parameters';break
+        if adaptive and i>=3 and stagnant>=2 and len(tried)>=len(model.q):
+            convergence='stalled';events.append({'stage':'convergence','reason':'two stalled passes after parameter coverage','passes':i});break
+        if adaptive and i>=2 and float(mean(scores(fit,tris,R)))<.003:
+            convergence='small_fit_residual';break
         frame=frame_for(current_geometry,tris,R,tracker.snapshot())
         tracker.observe(frame)
         b=frame.scores;r=frame.residual;cols=[];active=[];outer=[];attributions=[]
         # Previously unexplored parameters are prioritized, then strongest
         # residual sensitivities. Limit expensive CAD perturbations per stage.
-        order=sorted(range(len(q)),key=lambda j:(j in tried,-salience.get(j,0),j))[:24]
+        order=sorted(range(len(q)),key=lambda j:(j in tried,-salience.get(j,0),j))[:(4 if _branch_probe else 24)]
+        # Reserve a material share of the remaining wall time for solving,
+        # candidate checking and further passes. A partial but stable
+        # linearization is preferable to using the whole budget on derivatives.
+        linear_start=time.monotonic();remaining=max(0.,search_deadline-linear_start)
+        linear_deadline=linear_start+(.58*remaining if adaptive else remaining)
+        derivative_processed=0
         for j in order:
-            if timed_out():break
-            tried.add(j);d=np.zeros(len(q));found=False
+            if timed_out() or (adaptive and cols and time.monotonic()>=linear_deadline):break
+            tried.add(j);derivative_processed+=1;d=np.zeros(len(q));found=False
             for h in (.035,.075):
                 if timed_out():break
                 d[j]=h
@@ -511,8 +747,11 @@ def refine(model,items,*,trusted=False,iterations=3,structural_candidate=None,pr
                     found=True;break
                 except (ValueError,Unsupported,RuntimeError):continue
             if not found:salience[j]=0.
-        if not cols:events.append({'stage':'numeric','reason':'no stable editable columns','derivative_attempted':len(order),'solver_called':False});continue
-        J=np.column_stack(cols);N=[frame.weight_nuisance(c) for c in nuisance_camera(tris,R)]+frame.relative_depth_nuisance()
+        if not cols:stagnant+=1;events.append({'stage':'numeric','reason':'no stable editable columns','derivative_attempted':derivative_processed,'solver_called':False});continue
+        J=np.column_stack(cols);N=[]
+        blocks=nuisance_camera(tris,R,frame)
+        for j,c in frame.relative_depth_blocks():blocks.setdefault(j,[]).append(c)
+        local_blocks=[(frame.slices[j],c) for j,c in sorted(blocks.items())]
         if ortho_mode:
             for ax in np.eye(3):
                 h=.025;N.append((resid(tris,Rotation.from_rotvec(ax*h).as_matrix()@R)-resid(tris,Rotation.from_rotvec(-ax*h).as_matrix()@R))/(2*h))
@@ -522,26 +761,44 @@ def refine(model,items,*,trusted=False,iterations=3,structural_candidate=None,pr
             j=np.flatnonzero(np.asarray(outer)>.04)
             if len(j):use=j;stage='envelope'
         elif iterations>=3 and i==1:
-            j=np.flatnonzero((np.asarray(outer)<=.04)&(np.asarray([a['local_evidence'] for a in attributions])>1e-9))
+            j=np.flatnonzero((np.asarray(outer)<=.04)&(np.asarray([a.get('local_evidence_any',a['local_evidence']) for a in attributions])>1e-9))
             if len(j):
                 N.extend(J[:,k] for k in range(len(active)) if k not in set(j));use=j;stage='local_conditional'
         J=J[:,use];active=[active[k] for k in use];attrs=[attributions[k] for k in use]
-        J,U,s,V,rp,authority=frame.authorize(J,np.column_stack(N) if N else np.empty((len(r),0)))
+        from observation13 import BlockNuisance
+        projector=BlockNuisance(local_blocks,N)
+        J,U,s,V,rp,authority=frame.authorize(J,projector,allow_single_depth=trusted and not pose_ambiguous)
         for mode in authority['modes']:
             mode['parameter_direction']=[dict(field=model.fields[j][0],coefficient=float(v)) for j,v in zip(active,mode.pop('direction')) if abs(v)>.05]
         if not len(s):
-            events.append({'stage':'numeric','phase':stage,'reason':'unobservable or single-view-only modes','derivative_attempted':len(order),'solver_called':False,
-                           'parameter_attribution':dict(zip([model.fields[j][0] for j in active],attrs)),**authority});continue
+            events.append({'stage':'numeric','phase':stage,'reason':'unobservable or single-view-only modes','derivative_attempted':derivative_processed,'solver_called':False,
+                           'parameter_attribution':dict(zip([model.fields[j][0] for j in active],attrs)),**authority})
+            stagnant+=1
+            if not _branch_probe and not timed_out() and deadline-time.monotonic()>2:
+                prof,info=profile_coordinate(model,q,R,frame,active,J,V,attrs,min(search_deadline,time.monotonic()+max(6,min(25,max_seconds*.15))),trusted=trusted,pose_ambiguous=pose_ambiguous,visited=profile_visited)
+                events.append(dict(stage='profile',**info))
+                if prof is not None:
+                    q,tris,current_geometry=prof['q'],prof['tri'],prof['geometry'];tracker.update(current_geometry);stagnant=0
+            continue
         # r and J are both projected off the same nuisance span, with the same frozen evidence row scales.
         coeff=U.T@rp;step=-V.T@(coeff*s/(s*s+.015**2))
-        d=np.zeros(len(q));d[active]=step*min(1,.12/max(np.max(abs(step)),1e-12))
-        accepted=False
+        d=np.zeros(len(q));d[active]=step*min(1,trust_radius/max(np.max(abs(step)),1e-12))
+        accepted=False;accepted_scale=None;trust_ratio=None
+        used_single_depth=any(m.get('authority')=='metric_depth_single' for m in authority['modes'])
         for scale in (1.,.5,.25):
             candidate=q+scale*d
             try:candidate_geometry=model.build(candidate);t=mesh(candidate_geometry)
             except (ValueError,Unsupported,RuntimeError):continue
             if fg(b,scores(fit,t,R)):
-                q,tris,current_geometry=candidate,t,candidate_geometry;accepted=True;break
+                if used_single_depth:
+                    support=transition_evidence(fit,groups,tris,R,t,R,trusted=trusted)
+                    if support['oppose_groups'] or (not support['metric_groups'] and len(support['support_groups'])<2):continue
+                if adaptive:
+                    from observation13 import project_nuisance
+                    _,new_rp,_=project_nuisance(np.empty((len(rp),0)),projector,frame.vector(t,R))
+                    pred=float(rp@rp-(rp+J@(scale*d[active]))@(rp+J@(scale*d[active])))
+                    if pred>1e-10:trust_ratio=float((rp@rp-new_rp@new_rp)/pred)
+                accepted_scale=scale;q,tris,current_geometry=candidate,t,candidate_geometry;accepted=True;break
         fallback=False
         if not accepted and not timed_out():
             # Nonlinear raster/Boolean response may defeat one linear step;
@@ -564,7 +821,17 @@ def refine(model,items,*,trusted=False,iterations=3,structural_candidate=None,pr
         if accepted:
             try:tracker.update(current_geometry)
             except Exception:tracker.invalidate(current_geometry);events.append({'stage':'face_tracking','reason':'identity transfer unavailable'})
-        events.append({'stage':'numeric','phase':stage,'accepted':accepted,'authorized_search_fallback':fallback,'derivative_attempted':len(order),'solver_called':True,'camera_nuisance_modes':len(N),'fields':[model.fields[j][0] for j in active],'parameter_attribution':dict(zip([model.fields[j][0] for j in active],attrs)),**authority})
+        stagnant=0 if accepted else stagnant+1
+        if adaptive:
+            if not accepted or trust_ratio is not None and trust_ratio<.25:trust_radius=max(.035,.65*trust_radius)
+            elif accepted_scale==1. and trust_ratio is not None and trust_ratio>.75:trust_radius=min(.22,1.25*trust_radius)
+        events.append({'stage':'numeric','phase':stage,'accepted':accepted,'authorized_search_fallback':fallback,'derivative_attempted':derivative_processed,'solver_called':True,'camera_nuisance_modes':projector.rank,'fields':[model.fields[j][0] for j in active],'parameter_attribution':dict(zip([model.fields[j][0] for j in active],attrs)),'trust_radius_next':trust_radius,'trust_ratio':trust_ratio,'linearization_partial':derivative_processed<len(order),'requested_derivatives':len(order),**authority})
+        if not accepted and not _branch_probe and not timed_out() and deadline-time.monotonic()>2:
+            prof,info=profile_coordinate(model,q,R,frame,active,J,V,attrs,min(search_deadline,time.monotonic()+max(6,min(25,max_seconds*.15))),trusted=trusted,pose_ambiguous=pose_ambiguous,visited=profile_visited)
+            events.append(dict(stage='profile',**info))
+            if prof is not None:
+                q,tris,current_geometry=prof['q'],prof['tri'],prof['geometry'];tracker.update(current_geometry);stagnant=0
+    if timed_out():convergence='budget_exhausted'
     numeric=[e for e in events if e['stage']=='numeric']
     final=scores(fit,tris,R);selected=None;selected_reason=None
     # If the source graph did not authorize an effective deformation, attempt
@@ -575,7 +842,7 @@ def refine(model,items,*,trusted=False,iterations=3,structural_candidate=None,pr
             from analysis13 import infer_exact
             alternate,admission=infer_exact(model.initial)
             if alternate is not None and alternate.source!=model.source and alternate.fields:
-                aq,ar,rr=refine(alternate,[v for v in items if v['split']=='fit'],trusted=trusted,iterations=2,allow_reparam=False,pose=pose,return_proposal=True,max_seconds=max(1,deadline-time.monotonic()))
+                aq,ar,rr=refine(alternate,[v for v in items if v['split']=='fit'],trusted=trusted,iterations=2,pose=pose,allow_reparam=False,return_proposal=True,max_seconds=max(1,deadline-time.monotonic()))
                 at=mesh(alternate.build(aq));ascore=scores(fit,at,ar)
                 use=bool(rr.get('numeric_candidate_accepted') and fg(final,ascore))
                 events.append({'stage':'reparameterization','attempted':True,'accepted':use,'kind':admission.get('kind'),'numeric_solver_called':rr.get('numeric_solver_called',False),'parameter_count':len(alternate.fields)})
@@ -593,7 +860,7 @@ def refine(model,items,*,trusted=False,iterations=3,structural_candidate=None,pr
     # A selected alternative representation or accepted final numerical
     # update has not yet exhausted its continuous correction directions.
     route=last_frame.route(trusted=trusted,commit_authorized=commit_authorized,
-                           numeric_info=numeric,pose_ambiguous=pose_ambiguous)
+                           numeric_info=numeric,pose_ambiguous=pose_ambiguous,convergence=convergence,profile_info=[e for e in events if e.get('stage')=='profile'])
     if selected_reason=='exact_reparameterization':
         route.update(eligible=False,reason='numeric_reparameterization_still_progressing')
     route_reason=route['reason'];extra_calls=0;mock_calls=0
@@ -633,17 +900,45 @@ def refine(model,items,*,trusted=False,iterations=3,structural_candidate=None,pr
     except Exception as exc:
         audit_error=type(exc).__name__+': '+str(exc)[:160];audit0=np.array([]);af=np.array([]);commit_authorized=False
         events.append({'stage':'final_audit','reason':audit_error})
-    candidate_fit=final.copy();accepted=bool(commit_authorized and gate(start,final,audit0,af,weights=weights))
+    candidate_fit=final.copy()
+    safeguards={'allowed':True,'protected_feature_conflicts':[],'large_pose_supported':True,'metric_depth_contradiction':False}
+    # One final candidate is chosen on fit only. Apply additional evidence
+    # safeguards before the irrevocable commit, never optimize on audit.
+    if (commit_authorized and not return_proposal):
+        try:
+            angle=float(np.degrees(np.linalg.norm(Rotation.from_matrix(R).as_rotvec())))
+            if angle>8 and ortho_mode:
+                ev=transition_evidence(fit,groups,tris,np.eye(3),tris,R,trusted=trusted)
+                ok,why=pose_change_authorized(ev,angle,ambiguous=pose_ambiguous)
+                safeguards.update(large_pose_supported=bool(ok),large_pose_reason=why)
+                if not ok:safeguards['allowed']=False
+            if mean(start)<.20:
+                # Strong prior fit means preserve independently well-explained
+                # regions; this never uses an actual GT IoU threshold.
+                base_frame=EvidenceFrame(model.initial,fit,weights,groups,np.eye(3),triangles=baseline_mesh)
+                conf=protected_feature_conflicts(base_frame,tris,R)
+                safeguards['protected_feature_conflicts']=conf
+                if conf:safeguards['allowed']=False
+            if any(v.depth_reason=='metric' for v in fit+audit):
+                for vs in (fit,audit):
+                    if not vs:continue
+                    info=transition_evidence(vs,[[i] for i in range(len(vs))],baseline_mesh,np.eye(3),tris,R,trusted=trusted)
+                    if any(z['metric_depth_pixels']>=12 and z['metric_depth_gain']<-.025 or z['metric_depth_lost']>max(8,.04*z['metric_depth_pixels']) for z in info['views']):
+                        safeguards['metric_depth_contradiction']=True;safeguards['allowed']=False
+        except Exception as exc:
+            safeguards.update(allowed=False,error=type(exc).__name__+': '+str(exc)[:150])
+    events.append(dict(stage='final_safeguards',**safeguards))
+    accepted=bool(commit_authorized and safeguards['allowed'] and gate(start,final,audit0,af,weights=weights,groups=groups))
     if not accepted and not return_proposal:q=model.q.copy();R=np.eye(3);final=start;af=audit0;selected=None;selected_reason=None
     if accepted and selected_reason=='structural':
         try:tracker.update(selected.build(q))
         except Exception:tracker.invalidate(selected.build(q));events.append({'stage':'face_tracking','reason':'structural correspondence unresolved'})
     tracking=dict(events=tracker.events,final_tracks=tracker.snapshot() if accepted else tracker.initial,identity_is_hypothesis=True)
-    diagnostic='analysis_candidate_only_no_independent_audit' if not commit_authorized else 'structural_candidate_committed' if accepted and selected_reason=='structural' else 'numerical_update_committed' if accepted and (selected_reason=='exact_reparameterization' or any(e.get('accepted') for e in numeric)) else ('pose_only_committed' if accepted else 'audit_or_fit_rollback' if any(e.get('accepted') for e in numeric) else 'no_authorized_update')
+    diagnostic='analysis_candidate_only_no_independent_audit' if not commit_authorized else 'structural_candidate_committed' if accepted and selected_reason=='structural' else 'numerical_update_committed' if accepted and (selected_reason=='exact_reparameterization' or any(e.get('accepted') for e in numeric) or any(e.get('stage') in ('pose_profile','profile') and e.get('accepted') for e in events)) else ('pose_only_committed' if accepted else 'audit_or_fit_rollback' if any(e.get('accepted') for e in numeric) else 'no_authorized_update')
     report=dict(status='accept' if accepted else 'rollback',refinement_outcome=diagnostic,
-                analysis_entered=True,parameter_count=len(model.fields),attempted_parameter_count=len(tried),attempted_parameter_ids=[model.fields[j][0] for j in sorted(tried)],selected_parameter_count=len(q),structural_committed=accepted and selected_reason=='structural',reparameterized_commit=accepted and selected_reason=='exact_reparameterization',numeric_attempted=bool(numeric),numeric_solver_called=any(e.get('solver_called') for e in numeric) or any(e.get('numeric_solver_called') for e in events if e['stage']=='reparameterization'),numeric_candidate_accepted=any(e.get('accepted') for e in numeric) or selected_reason=='exact_reparameterization',
+                analysis_entered=True,parameter_count=len(model.fields),attempted_parameter_count=len(tried),attempted_parameter_ids=[model.fields[j][0] for j in sorted(tried)],selected_parameter_count=len(q),structural_committed=accepted and selected_reason=='structural',reparameterized_commit=accepted and selected_reason=='exact_reparameterization',numeric_attempted=bool(numeric),numeric_solver_called=any(e.get('solver_called') for e in numeric) or any(e.get('numeric_solver_called') for e in events if e['stage']=='reparameterization'),numeric_candidate_accepted=any(e.get('accepted') for e in numeric) or any(e.get('stage') in ('pose_profile','profile') and e.get('accepted') for e in events) or selected_reason=='exact_reparameterization',
                 numeric_committed=diagnostic=='numerical_update_committed',fit_before=start.tolist(),fit_final=final.tolist(),audit_before=audit0.tolist(),audit_final=af.tolist(),events=events,
-                commit_authorized=commit_authorized,face_tracking=tracking,observation_cache=[v.stats() for v in fit+audit],audit_error=audit_error,time_budget_seconds=float(max_seconds),time_budget_reached=timed_out(),candidate_fit_scores=candidate_fit.tolist(),rotation=R.tolist(),log_parameters=q.tolist(),scale_source='relative only; no independently measured physical scale',
+                commit_authorized=commit_authorized,commit_safeguards=safeguards,face_tracking=tracking,observation_cache=[v.stats() for v in fit+audit],audit_error=audit_error,time_budget_seconds=float(max_seconds),time_budget_reached=timed_out(),convergence_status=convergence,adaptive_iterations=adaptive,profiled_fields=sorted(profile_visited),candidate_fit_scores=candidate_fit.tolist(),rotation=R.tolist(),log_parameters=q.tolist(),scale_source='relative only; no independently measured physical scale',
                 structural_route='evidence_supported_review_candidate' if route['eligible'] else 'uncertain_or_no_numeric_evidence' if np.mean(final)>.035 else 'not_requested',structural_route_reason=route_reason,structural_evidence=route,pose_ambiguous=pose_ambiguous,additional_api_calls=extra_calls,mock_proposal_calls=mock_calls)
     if selected is not None:report['selected_source']=selected.source
     return q,R,report
@@ -665,6 +960,10 @@ def run(source,items,out,*,numeric=True,pose=True,prepared=None,trusted=False,st
     out=Path(out);out.mkdir(parents=True,exist_ok=False)
     code=Path(source).read_text(encoding='utf-8') if source is not None else None
     registered=[]
+    view_policy=dict(fit_views=sum(v.get('split')=='fit' for v in items),audit_views=sum(v.get('split')=='audit' for v in items))
+    selection_path=out.parent/'view_selection.json'
+    if selection_path.is_file():
+        selection=json.loads(selection_path.read_text(encoding='utf-8'));view_policy.update(ai_selected_groups=selection['selected_groups'],ai_selected_views=len(selection['selected_groups']))
     for item in items:
         v=dict(item)
         for k in ('image','mask','depth_npz'):
@@ -674,7 +973,7 @@ def run(source,items,out,*,numeric=True,pose=True,prepared=None,trusted=False,st
     if code is not None:(out/'initial.py').write_text(code,encoding='utf-8')
     try:m,admission=prepared if prepared is not None else admit(step=initial_step,source=code)
     except Exception as exc:
-        (out/'report.json').write_text(json.dumps(dict(status='initial_geometry_unavailable',analysis_entered=False,numeric_attempted=False,numeric_committed=False,reason=type(exc).__name__+': '+str(exc)[:250]),indent=2))
+        (out/'report.json').write_text(json.dumps(dict(status='initial_geometry_unavailable',view_policy=view_policy,analysis_entered=False,numeric_attempted=False,numeric_committed=False,reason=type(exc).__name__+': '+str(exc)[:250]),indent=2))
         raise
     # Respect named user locks; an unrecognized field is not silently ignored.
     known={f[0] for f in m.fields}
@@ -705,16 +1004,16 @@ def run(source,items,out,*,numeric=True,pose=True,prepared=None,trusted=False,st
     def rollback(reason,status,partial=None):
         shutil.copyfile(out/'initial.step',out/'result.step')
         if initial_model.source is not None:(out/'refined.py').write_text(initial_model.source,encoding='utf-8')
-        r=dict(status=status,analysis_entered=True,analysis_complete=analysis['analysis_complete'],parameterization=admission,
+        r=dict(status=status,view_policy=view_policy,analysis_entered=True,analysis_complete=analysis['analysis_complete'],parameterization=admission,
                numeric_attempted=None if status=='refinement_error_rolled_back' else False,numeric_solver_called=None if status=='refinement_error_rolled_back' else False,numeric_committed=False,refinement_outcome='analysis_only',reason=reason,additional_api_calls=0,adapter='native13',errors=[],final_score=None,score_definition='native view loss; unavailable when optimization is not run')
         if partial:r.update(numeric_attempted=partial.get('numeric_attempted'),numeric_solver_called=partial.get('numeric_solver_called'),refinement_outcome='export_rollback',additional_api_calls=partial.get('additional_api_calls'))
         elif status=='refinement_error_rolled_back' and structural_ai:r['additional_api_calls']=None
         (out/'report.json').write_text(json.dumps(r,indent=2));return r
     if not analysis['analysis_complete']:return rollback('missing_or_invalid_fit_observations','analysis_partial')
     if analysis_only:return rollback('analysis-only requested or unresolved user locks','analysis_only')
-    try:q,R,report=refine(m,items,trusted=trusted,pose=pose,iterations=3 if numeric else 0,preanalysis=analysis,max_seconds=max_seconds,view_cache=views_cache,initial_mesh=first_mesh,structural_ai=structural_ai,structural_provider=structural_provider,allow_reparam=numeric and not (locked_fields or editable_fields is not None),structural_candidate=Path(structural_candidate).read_text(encoding='utf-8') if structural_candidate else None)
+    try:q,R,report=refine(m,items,pose=pose,iterations=None if numeric else 0,trusted=trusted,preanalysis=analysis,max_seconds=max_seconds,view_cache=views_cache,initial_mesh=first_mesh,structural_ai=structural_ai,structural_provider=structural_provider,allow_reparam=not (locked_fields or editable_fields is not None),structural_candidate=Path(structural_candidate).read_text(encoding='utf-8') if structural_candidate else None)
     except Exception as exc:return rollback(type(exc).__name__+': '+str(exc)[:250],'refinement_error_rolled_back')
-    report.update(parameterization=admission,analysis_complete=analysis['analysis_complete'],adapter='native13',errors=[],final_score=max(0.,1.-float(np.mean(report['fit_final']))),score_definition='1 minus native view loss; not legacy score',audit_decision=report['status'])
+    report.update(view_policy=view_policy,parameterization=admission,analysis_complete=analysis['analysis_complete'],adapter='native13',errors=[],final_score=max(0.,1.-float(np.mean(report['fit_final']))),score_definition='1 minus native view loss; not legacy score',audit_decision=report['status'])
     if report.get('selected_source') is not None:
         m=ParametricCAD(report.pop('selected_source'))
         (out/'selected_parameter_graph.json').write_text(json.dumps(m.graph(),indent=2))
@@ -731,16 +1030,18 @@ def run(source,items,out,*,numeric=True,pose=True,prepared=None,trusted=False,st
         return rollback('export failed; '+type(exc).__name__,'export_rollback',report)
     (out/'report.json').write_text(json.dumps(report,indent=2));return report
 
-def generate(items,out,geometry_evidence=None):
+def generate(items,out,geometry_evidence=None,*,execution_repair=False,max_views=8):
     """Explicit --direct only; no implicit API call and no CRAFT dependency."""
     from astra10 import config,BoundedClient
     from openai import OpenAI
     cfg=config();cli=BoundedClient(OpenAI(api_key=cfg.key,base_url=cfg.endpoint.rsplit('/chat/completions',1)[0],max_retries=0,timeout=cfg.timeout),cfg)
-    msg=[{'type':'text','text':'Generate a CadQuery Python program for the mechanical part. Use import cadquery as cq, explicit named dimensional parameters, a single valid solid named result. No external imports except math, no IO. Use the visual evidence and preserve uncertain features conservatively. Output only a Python code fence.'}]
-    fit=[v for v in items if v['split']=='fit']
+    msg=[{'type':'text','text':'Generate a CadQuery Python program for the mechanical part. Use import cadquery as cq, explicit named dimensional parameters, a single valid solid named result. No external imports except math, no IO. Use the selected complementary visual evidence and preserve uncertain features conservatively. Unseen surfaces are not proof of absence. Output only a Python code fence.'}]
+    from view_selection import select_views
+    fit,selection=select_views(items,maximum=max_views)
+    Path(out).parent.joinpath('view_selection.json').write_text(json.dumps(selection,indent=2),encoding='utf-8')
     observations=[]
     for i,v in enumerate(fit):
-        item={'view':i,'projection':v.get('projection','pinhole'),'image_size':[v.get('width'),v.get('height')],
+        item={'view':i,'source_group':str(v.get('group',i)),'projection':v.get('projection','pinhole'),'image_size':[v.get('width'),v.get('height')],
               'confidence':v.get('confidence',1.0)}
         if v.get('projection')=='orthographic':
             item.update(front=v.get('front'),up_axis='world Z',bbox_longest_axis_normalized=1)
@@ -755,9 +1056,43 @@ def generate(items,out,geometry_evidence=None):
     msg.append({'type':'text','text':'Use this fit-only geometric camera evidence. Known orthographic front vectors use world XYZ; estimated pinhole poses are uncertain and must not be treated as measured dimensions. '+json.dumps(geom,allow_nan=False)})
     for v in fit:
         msg.append({'type':'image_url','image_url':{'url':'data:image/png;base64,'+base64.b64encode(Path(v['image']).read_bytes()).decode()}})
-    r=cli.chat.completions.create(model=cfg.model,messages=[{'role':'user','content':msg}])
+    cli.stage_prefix="direct_initial";retry_used=False
+    try:r=cli.chat.completions.create(model=cfg.model,messages=[{'role':'user','content':msg}])
+    except RuntimeError as exc:
+        # A returned truncation is not an execution-time bug; never complete
+        # missing code by guessing. Only explicit repair permission allows
+        # one fresh generation attempt, not timeout/transport retries.
+        if not execution_repair or str(exc) not in ('AI output incomplete: length','AI output incomplete: incomplete'):raise
+        retry_used=True;cli.stage_prefix='direct_execution_repair'
+        retry_msg=list(msg)+[{'type':'text','text':'The previous output was truncated. Generate a complete, concise executable CAD program from these same fit images. Compress repetition into named loops; finish the result before the token limit. Do not make additional hypotheses.'}]
+        r=cli.chat.completions.create(model=cfg.model,messages=[{'role':'user','content':retry_msg}],max_completion_tokens=getattr(cfg,'max_output',12000))
     raw=r.choices[0].message.content or '';m=re.search(r'```(?:python|py)?\s*\n(.*?)```',raw,re.S)
     code=m.group(1).strip() if m else raw.strip()
     p=Path(out);p.write_text(code+'\n',encoding='utf-8')
     p.with_suffix('.response.txt').write_text(raw,encoding='utf-8')
+    if execution_repair:
+        from cadquery_safe import deterministic_execution_repair
+        info=dict(initial_execution_valid=False,deterministic_repair=False,paid_repair_calls=int(retry_used),truncation_retry=retry_used)
+        try:valid(GeometryInterpreter().run(code));info['initial_execution_valid']=True
+        except Exception as exc:
+            info['initial_error']=type(exc).__name__+': '+str(exc)[:300]
+            try:
+                repaired,detail=deterministic_execution_repair(code);valid(GeometryInterpreter().run(repaired))
+                p.with_suffix('.original.py').write_text(code,encoding='utf-8');p.write_text(repaired+'\n',encoding='utf-8')
+                info.update(deterministic_repair=True,repair=detail)
+            except Exception:
+                # Explicitly opted-in, one additional execution-only proposal.
+                # It never sees audit or ground truth and is not semantic precision evidence.
+                try:
+                    if retry_used:raise RuntimeError('extra generation budget already used')
+                    cli.stage_prefix='direct_execution_repair';info['paid_repair_calls']=1
+                    repair_prompt={'role':'user','content':'Repair execution of the following CadQuery program only. Keep all specified dimensions and design intent; do not invent missing geometry or uncertain features. Return Python code only, named result, no IO/imports except cadquery and math. If impossible return no code. Error: '+info['initial_error']+'\n'+code[:30000]}
+                    rr=cli.chat.completions.create(model=cfg.model,messages=[repair_prompt],max_completion_tokens=4096)
+                    raw2=rr.choices[0].message.content or '';p.with_suffix('.repair_response.txt').write_text(raw2,encoding='utf-8')
+                    m2=re.search(r'```(?:python|py)?\s*\n(.*?)```',raw2,re.S);newcode=m2.group(1).strip() if m2 else raw2.strip()
+                    try:valid(GeometryInterpreter().run(newcode))
+                    except Exception:newcode,_=deterministic_execution_repair(newcode);valid(GeometryInterpreter().run(newcode))
+                    p.with_suffix('.original.py').write_text(code,encoding='utf-8');p.write_text(newcode+'\n',encoding='utf-8');info['paid_repair_valid']=True
+                except Exception as e:info['paid_repair_valid']=False;info['repair_error']=type(e).__name__+': '+str(e)[:200]
+        p.with_suffix('.execution_repair.json').write_text(json.dumps(info,indent=2),encoding='utf-8')
     return p

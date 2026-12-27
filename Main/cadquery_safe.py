@@ -176,3 +176,60 @@ class GeometryInterpreter:
         obj=self.vars['result'];obj=obj.val() if isinstance(obj,self.cq.Workplane) else obj
         if not isinstance(obj,self.cq.Shape) or not obj.Solids():raise Unsupported('Reference result not valid solid geometry')
         return obj
+
+
+def deterministic_execution_repair(code):
+    """Repair syntax conventions only, never invent missing geometry.
+    No general exec, file access, arbitrary imports, or guessed operations.
+    Returns canonical code and a small explicit change log, or raises.
+    """
+    text=code.strip();changes=[]
+    fence=re.fullmatch(r'```(?:python|py)?\s*\n(.*?)```',text,re.S)
+    if fence:text=fence.group(1).strip();changes.append('remove_complete_code_fence')
+    tree=ast.parse(text);mapping={};seen_import=False;body=[]
+    allowed_direct=CQ_CTORS|set(CQ_FACTORY)|{'selectors'}
+    for stmt in tree.body:
+        if isinstance(stmt,ast.Import):
+            remaining=[]
+            for a in stmt.names:
+                if a.name=='cadquery':
+                    alias=a.asname or 'cadquery';seen_import=True
+                    if alias!='cq':mapping[alias]=ast.Name(id='cq',ctx=ast.Load());changes.append('normalize_cadquery_alias')
+                else:remaining.append(a)
+            if remaining:body.append(ast.Import(names=remaining))
+            if any(a.name=='cadquery' for a in stmt.names):body.append(ast.Import(names=[ast.alias(name='cadquery',asname='cq')]))
+        elif isinstance(stmt,ast.ImportFrom) and stmt.module=='cadquery' and stmt.level==0:
+            if any(a.name not in allowed_direct for a in stmt.names):raise Unsupported('Unapproved CAD import')
+            seen_import=True
+            for a in stmt.names:
+                name=a.asname or a.name
+                if name in mapping:raise Unsupported('Ambiguous CAD alias')
+                mapping[name]=ast.Attribute(value=ast.Name(id='cq',ctx=ast.Load()),attr=a.name,ctx=ast.Load())
+            body.append(ast.Import(names=[ast.alias(name='cadquery',asname='cq')]))
+            changes.append('normalize_whitelisted_cadquery_imports')
+        else:body.append(stmt)
+    # Refuse if alias has been rebound or scoped; don't reinterpret a
+    # geometry variable/argument as a constructor or module.
+    stores={n.id for n in ast.walk(tree) if isinstance(n,ast.Name) and isinstance(n.ctx,(ast.Store,ast.Del))}
+    stores|={n.arg for n in ast.walk(tree) if isinstance(n,ast.arg)}
+    stores|={n.name for n in ast.walk(tree) if isinstance(n,ast.FunctionDef)}
+    if set(mapping)&stores:raise Unsupported('Shadowed CAD import cannot be deterministically repaired')
+    tree.body=body
+    import copy
+    class Alias(ast.NodeTransformer):
+        def visit_Name(self,n):
+            return ast.copy_location(copy.deepcopy(mapping[n.id]),n) if isinstance(n.ctx,ast.Load) and n.id in mapping else n
+    tree=Alias().visit(tree)
+    if 'result' not in stores and tree.body:
+        last=tree.body[-1]
+        # Only explicit FINAL show_object(name) establishes output intent.
+        if isinstance(last,ast.Expr) and isinstance(last.value,ast.Call) and isinstance(last.value.func,ast.Name) and last.value.func.id=='show_object' and len(last.value.args)==1 and isinstance(last.value.args[0],ast.Name):
+            name=last.value.args[0].id
+            if name not in stores:raise Unsupported('Displayed result is not an assigned solid')
+            tree.body.insert(-1,ast.Assign(targets=[ast.Name(id='result',ctx=ast.Store())],value=ast.Name(id=name,ctx=ast.Load())))
+            changes.append('bind_explicit_displayed_output')
+    if not changes:raise Unsupported('No deterministic syntax-convention repair available')
+    result=ast.unparse(ast.fix_missing_locations(tree))
+    # Full restricted interpreter validates the canonicalized program.
+    shape=GeometryInterpreter().run(result)
+    return result,dict(changes=changes,valid_solid=True,geometry_invented=False)

@@ -1,3 +1,14 @@
+# Resolve the release before importing any version-specific modules.
+if __name__ == "__main__":
+    import os, sys
+    from pathlib import Path
+    release = os.environ.get("GEAR_VERSION", "1.4.2")
+    if release == "1.3.2":
+        script = Path(__file__).resolve().parents[1] / "baseline132" / Path(__file__).name
+        os.execv(sys.executable, [sys.executable, "-X", "utf8", str(script), *sys.argv[1:]])
+    if release != "1.4.2":
+        raise SystemExit("GEAR_VERSION must be 1.4.2 or 1.3.2")
+
 from pathlib import Path
 import argparse, json, os, subprocess, sys
 from craft091 import check,read,convert,fixture
@@ -37,7 +48,11 @@ def mask_auto(rgb):
 
 def prepare(src,out):
     files=sorted(f for f in src.iterdir() if f.suffix.lower() in {'.png','.jpg','.jpeg','.webp'} and f.is_file())
-    check(4<=len(files)<=20,'Use 4 to 20 distinct photos in a dedicated folder')
+    check(4<=len(files)<=64,'Use 4 to 64 distinct photos in a dedicated folder')
+    n=len(files)
+    # Preserve the official four-view split. For dense sets, reserve 4–8
+    # evenly spaced held-out frames before any fit-only inference/selection.
+    audit_ids=set(range(3,n,4)) if n<12 else set(np.linspace(1,n-2,min(8,max(4,n//8)),dtype=int))
     seen=set()
     views=[]
     for i,f in enumerate(files):
@@ -61,7 +76,7 @@ def prepare(src,out):
         im.save(photo)
         Image.fromarray(mask.astype('uint8')*255).save(maskpath)
         views.append(dict(group=str(i),image=str(photo),mask=str(maskpath),
-                        split='audit' if i%4==3 else 'fit',width=im.width,height=im.height,size=list(mask.shape)))
+                        split='audit' if i in audit_ids else 'fit',width=im.width,height=im.height,size=list(mask.shape)))
     return views
 
 
@@ -69,52 +84,91 @@ def masks(v):
     return np.asarray(Image.open(v['mask']))>127
 
 
-def poses(views,weights,out,save_depth=True):
+@vg.inference_session()
+def poses(views,weights,out,save_depth=True,batch_size=16):
+    """Fit-only geometry, with registered overlapping batches for long sets.
+    Audit registration never alters fitted camera/point/depth estimates.
+    All batches must pass gauge consistency checks; no silent omitted views.
+    """
     fit=[v for v in views if v['split']=='fit']
+    audits=[v for v in views if v['split']=='audit']
     check(weights.is_file(),'Missing VGGT weights')
+    check(8<=batch_size<=64,'VGGT batch size must be 8..64')
+    checks=[]
     def infer(items):
         rgb,boxes,A=vg.prepare([Path(v['image']) for v in items])
         K,E,D,C=vg.predict(rgb,weights,'auto')
         return np.linalg.solve(A,K),E,D,C,A
-    K,E,D,C,A=infer(fit)
-    clouds=[]
-    for v,k,e,d,c,a in zip(fit,K,E,D,C,A):
+    def centers(es):return np.array([-e[:,:3].T@e[:,3] for e in es])
+    def gauge(target,source):
+        u,_,vt=np.linalg.svd(np.mean([a[:,:3].T@b[:,:3] for a,b in zip(target,source)],axis=0))
+        r=u@vt
+        check(np.linalg.det(r)>0,'Inconsistent anchor rotations')
+        x,y=centers(source),centers(target)
+        X=(x-x.mean(0))@r.T;Y=y-y.mean(0)
+        scale=(X*Y).sum()/max((X*X).sum(),1e-12)
+        err=np.linalg.norm(scale*X-Y)/max(np.linalg.norm(Y),1e-12)
+        angle=np.max([Rotation.from_matrix(a[:,:3]@(b[:,:3]@r.T).T).magnitude() for a,b in zip(target,source)])
+        check(scale>0 and err<.15 and np.linalg.norm(Y)>1e-5 and angle<np.deg2rad(12),'Camera anchor disagreement')
+        return float(scale),r,y.mean(0)-scale*r@x.mean(0),float(err),float(np.rad2deg(angle))
+    def change(e,s,r,b):
+        R=e[:,:3]@r.T
+        return np.column_stack((R,s*e[:,3]-R@b))
+    clouds=[];cams={}
+    def add(v,k,e,d,c,a,s=1.):
         v.update(K=k.tolist(),R=e[:,:3].tolist(),t=e[:,3].tolist())
+        cams[id(v)]=e
         m=cv2.warpAffine(masks(v).astype('uint8'),a[:2],(d.shape[1],d.shape[0]),flags=cv2.INTER_NEAREST)
         good=(m>0)&np.isfinite(d)&(d>0)&np.isfinite(c)&(c>0)
         check(good.sum()>100,'Insufficient depth support')
         v['confidence']=float(np.clip(good.sum()/max(1,(m>0).sum()),.15,1.))
-        # Preserve only fit-view camera-Z depth and confidence in original
-        # photo coordinates. VGGT affine maps photo -> network pixels.
         if save_depth:
             w,h=int(v['width']),int(v['height'])
-            depth_original=cv2.warpAffine(np.where(good,d,0).astype(np.float32),a[:2],(w,h),flags=cv2.INTER_NEAREST|cv2.WARP_INVERSE_MAP)
+            depth_original=cv2.warpAffine(np.where(good,d*s,0).astype(np.float32),a[:2],(w,h),flags=cv2.INTER_NEAREST|cv2.WARP_INVERSE_MAP)
             confidence_original=cv2.warpAffine(np.where(good,c,0).astype(np.float32),a[:2],(w,h),flags=cv2.INTER_NEAREST|cv2.WARP_INVERSE_MAP)
             dp=out/f'depth_fit_{v["group"]}.npz'
             np.savez_compressed(dp,depth=depth_original,confidence=confidence_original)
             v.update(depth_npz=str(dp),depth_source='estimated_vggt',depth_scale=1.)
         y,x=np.where(good & (c>=np.median(c[good])))
-        xyz=np.column_stack((x,y,np.ones(len(x))))@np.linalg.inv(a@k).T*d[y,x,None]
+        if len(y)>4096:
+            pick=np.linspace(0,len(y)-1,4096,dtype=int);y,x=y[pick],x[pick]
+        xyz=np.column_stack((x,y,np.ones(len(x))))@np.linalg.inv(a@k).T*d[y,x,None]*s
         clouds.append((xyz-e[:,3])@e[:,:3])
-    # Separate forward pass: audit observations never enter the fitted cloud.
-    audits=[v for v in views if v['split']=='audit']
-    kk,ee,*_=infer(fit+audits)
-    def centers(es):return np.array([-e[:,:3].T@e[:,3] for e in es])
-    target=centers(E)
-    source=centers(ee[:len(fit)])
-    u,_,vt=np.linalg.svd(np.mean([a[:,:3].T@b[:,:3] for a,b in zip(E,ee)],axis=0))
-    r=u@vt
-    check(np.linalg.det(r)>0,'Inconsistent anchor rotations')
-    X=(source-source.mean(0))@r.T
-    Y=target-target.mean(0)
-    scale=(X*Y).sum()/max((X*X).sum(),1e-12)
-    err=np.linalg.norm(scale*X-Y)/max(np.linalg.norm(Y),1e-12)
-    check(scale>0 and err<.15 and np.linalg.norm(Y)>1e-5,'Camera anchor disagreement')
-    b=target.mean(0)-scale*r@source.mean(0)
-    for v,k,e in zip(audits,kk[len(fit):],ee[len(fit):]):
-        R=e[:,:3]@r.T
-        v.update(K=k.tolist(),R=R.tolist(),t=(scale*e[:,3]-R@b).tolist())
-    save(out/'camera_check.json',dict(relative_error=float(err)))
+    seed_indices=list(range(len(fit))) if len(fit)<=batch_size else np.linspace(0,len(fit)-1,batch_size,dtype=int).tolist()
+    seed=[fit[i] for i in seed_indices]
+    K,E,D,C,A=infer(seed)
+    for v,k,e,d,c,a in zip(seed,K,E,D,C,A):add(v,k,e,d,c,a)
+    # Fixed fit-only anchors spaced over the initial estimated camera centres.
+    # Farthest-point selection improves baseline conditioning.
+    centers0=centers(E);aid=[int(np.argmax(np.linalg.norm(centers0-centers0.mean(0),axis=1)))]
+    while len(aid)<min(4,len(seed)):
+        dist=np.min(np.linalg.norm(centers0[:,None]-centers0[aid][None,:],axis=2),axis=1)
+        dist[aid]=-1;aid.append(int(np.argmax(dist)))
+    anchors=[seed[i] for i in sorted(aid)]
+    anchor_e=np.array([cams[id(v)] for v in anchors])
+    rest=[v for i,v in enumerate(fit) if i not in seed_indices]
+    capacity=batch_size-len(anchors)
+    for start in range(0,len(rest),capacity):
+        part=rest[start:start+capacity]
+        kk,ee,dd,cc,aa=infer(anchors+part);n=len(anchors)
+        s,r,b,err,angle=gauge(anchor_e,ee[:n])
+        checks.append(dict(stage='fit_batch',count=len(part),relative_error=err,rotation_error_deg=angle))
+        for v,k,e,d,c,a in zip(part,kk[n:],ee[n:],dd[n:],cc[n:],aa[n:]):add(v,k,change(e,s,r,b),d,c,a,s)
+    if len(fit)+len(audits)<=batch_size:
+        # Preserve the old small-set calibration path.
+        audit_anchors=fit;audit_e=np.array([cams[id(v)] for v in fit])
+    else:audit_anchors=anchors;audit_e=anchor_e
+    capacity=batch_size-len(audit_anchors)
+    if audits and capacity<=0:raise ValueError('No audit batch capacity')
+    for start in range(0,len(audits),max(1,capacity)):
+        part=audits[start:start+capacity];n=len(audit_anchors)
+        kk,ee,*_=infer(audit_anchors+part)
+        s,r,b,err,angle=gauge(audit_e,ee[:n])
+        checks.append(dict(stage='audit_registration',count=len(part),relative_error=err,rotation_error_deg=angle))
+        for v,k,e in zip(part,kk[n:],ee[n:]):
+            e=change(e,s,r,b);v.update(K=k.tolist(),R=e[:,:3].tolist(),t=e[:,3].tolist())
+    save(out/'camera_check.json',dict(relative_error=max([c['relative_error'] for c in checks],default=0.),batch_size=batch_size,
+              fit_views=len(fit),audit_views=len(audits),registered_fit_views=len(cams),batches=checks))
     return np.concatenate(clouds)
 
 
@@ -162,11 +216,11 @@ def align(points,p,fit,triangles=None):
         if 'depth_npz' in view:cam['depth_scale']=float(view.get('depth_scale',1.))/float(s)
         return cam
     best=None
+    fit_masks=[masks(v) for v in fit]
     for _,s,Q,t in sorted(pool,key=lambda a:a[0])[:6]:
         try:
             scores=[]
-            for view in fit:
-                mask=masks(view)
+            for view,mask in zip(fit,fit_masks):
                 cam=camera(view,s,Q,t)
                 if triangles is not None:
                     from direct12 import render_evidence
@@ -181,12 +235,38 @@ def align(points,p,fit,triangles=None):
     quality,s,Q,t=best
     return lambda v:camera(v,s,Q,t),dict(min_fit_iou=quality,s=s,Q=Q.tolist(),t=t.tolist())
 
+def read_registered(scene):
+    cfg=json.loads(read(scene))
+    check('views' in cfg,'Missing views in registered scene')
+    for v in cfg['views']:
+        for k in ('image','mask','depth_npz'):
+            if k in v:v[k]=str((scene.parent/v[k]).resolve())
+    return cfg
+
+def refinement_mode(cfg,args):
+    """Old serialized mode labels are data provenance, not authorization.
+    Historical engines remain explicit command-line comparisons only.
+    """
+    previous=cfg.get('refinement_mode','native13')
+    check(previous in ('native13','adaptive11','legacy09'),'Unknown refinement_mode: '+str(previous))
+    mode='native13'
+    if getattr(args,'adaptive11',False):mode='adaptive11'
+    if getattr(args,'legacy_refine',False):mode='legacy09'
+    if getattr(args,'analysis_only',False):mode='native13'
+    if previous!=mode:cfg['source_refinement_mode']=previous
+    cfg['refinement_mode']=mode
+    return mode
+
+
 def initialize(args,src,out,fit,*,with_shape=False):
     if args.craft:
         root=args.craft_root.resolve()/'pipeline'
         check((root/'app.py').is_file(),'CRAFT pipeline not found')
         job=out/'request.json'
-        save(job,dict(images=[v['image'] for v in fit]))
+        from view_selection import select_views
+        selected,selection=select_views(fit,maximum=getattr(args,'ai_max_views',8))
+        save(out/'view_selection.json',selection)
+        save(job,dict(images=[v['image'] for v in selected]))
         dest=out/'native_plan.json'
         subprocess.run([args.craft_python,'-X','utf8',str(CORE/'craft091.py'),'_worker',str(root),str(job),str(dest)],check=True,timeout=int(os.getenv("GEAR_CRAFT_TIMEOUT","1800")))
         p=convert(json.loads(read(dest)))
@@ -320,7 +400,7 @@ def main(argv=None):
     cli=argparse.ArgumentParser()
     cli.add_argument('source',type=Path,nargs='?')
     cli.add_argument('--self-test',action='store_true')
-    cli.add_argument('--version',action='version',version='GEAR-CAD 1.3.2-consolidated-research-preview')
+    cli.add_argument('--version',action='version',version='GEAR-CAD 1.4.2-native-cleanup-preview')
     cli.add_argument('--benchcad',action='store_true',help='Known orthographic BenchCAD cameras, offline by default')
     cli.add_argument('--initial',type=Path,help='Existing initial.json for --benchcad')
     cli.add_argument('--benchcad-source',type=Path,help='Optional official scorer repository, evaluation after model selection only')
@@ -330,6 +410,10 @@ def main(argv=None):
     cli.add_argument('--analysis-only',action='store_true',help='Always report geometry, do not modify shape')
     cli.add_argument('--initial-step',type=Path,help='Existing valid STEP: analyze then infer exact parameters if possible')
     cli.add_argument('--craft',action='store_true',help='Optional legacy CRAFT initialization; off by default')
+    cli.add_argument('--select-views-only',action='store_true',help='Offline diagnostic: select AI images without calling AI or modifying CAD')
+    cli.add_argument('--ai-max-views',type=int,choices=range(4,9),default=8,help='Maximum fit images for direct AI generation; all fit images remain in refinement')
+    cli.add_argument('--vggt-batch-size',type=int,choices=range(8,65),default=16,help='Maximum camera inference views per registered batch')
+    cli.add_argument('--execution-repair-ai',action='store_true')
     cli.add_argument('--direct',action='store_true',help='Explicitly authorize one direct CadQuery generation call')
     cli.add_argument('--cadquery',type=Path,help='Offline CadQuery source, use new native parameter host')
     cli.add_argument('--structural-ai',action='store_true',help='Explicitly authorize at most one additional localized AI edit request after numeric evidence routing')
@@ -347,7 +431,7 @@ def main(argv=None):
         from tkinter import filedialog,messagebox,simpledialog
         root=tk.Tk()
         root.withdraw()
-        mode=simpledialog.askinteger("GEAR-CAD 1.3.2 research preview",
+        mode=simpledialog.askinteger("GEAR-CAD 1.4.2 research preview",
             "1  离线自检（建议首次运行）\n2  已标定 工程\n3  照片 + 本地 plan.json 或 initial.json\n4  照片 + Kimi 直接 CadQuery 初建\n5  可选 CRAFT 初建\n输入模式编号",
             initialvalue=1,minvalue=1,maxvalue=5,parent=root)
         if mode is None:return
@@ -375,8 +459,10 @@ def main(argv=None):
     cli.add_argument('--legacy-refine','--adaptive11',action='store_true',dest='old_mode',help=argparse.SUPPRESS)
     cli.add_argument('--live',action='store_true',help=argparse.SUPPRESS)
     a=cli.parse_args(argv)
+    if a.select_views_only and any([a.direct,a.craft,a.cadquery,a.craft_plan,a.initial_step,a.live,a.structural_ai,a.structural_candidate,a.self_test]):cli.error('Selection-only is an offline view diagnostic; do not request CAD generation/refinement')
+    if a.execution_repair_ai and not a.direct:cli.error('repair requires --direct')
     if a.old_mode or a.live:
-        print('Compatibility flags use 1.3.2. Extra AI requires --structural-ai.',file=sys.stderr)
+        print('Compatibility flags use 1.4.2. Extra AI requires --structural-ai.',file=sys.stderr)
     if not 1<=a.refine_seconds<=3600:cli.error('--refine-seconds must be in [1,3600]')
     if (a.direct or a.cadquery or a.craft_plan or a.initial_step) and (a.craft or a.width is not None):cli.error('Direct native host cannot use CRAFT, legacy AI correction, or box-only width override')
     if sum(bool(x) for x in (a.direct,a.cadquery,a.craft_plan))>1:cli.error('Choose exactly one direct initialization source')
@@ -425,6 +511,23 @@ def main(argv=None):
 
 
 def dispatch(src,out,a):
+    if a.select_views_only:
+        from view_selection import select_views
+        if src.is_file():
+            cfg=read_registered(src);views=cfg['views']
+        else:
+            photos=src/'photos' if a.benchcad and (src/'photos').is_dir() else src
+            views=prepare(photos,out)
+            if a.benchcad:
+                from view_geometry import FRONTS
+                check(len(views)==4,'BenchCAD requires four official views')
+                for v,front in zip(views,FRONTS):v.update(projection='orthographic',front=front,parallel_scale=.55)
+            else:poses(views,a.weights,out,batch_size=a.vggt_batch_size)
+        _,selection=select_views(views,maximum=a.ai_max_views)
+        save(out/'view_selection.json',selection)
+        print('Selected fit groups:',selection['selected_groups'])
+        return selection
+
     # Generator-independent native host. A cached source always takes the
     # offline path; a paid request is never inferred from missing files.
     if a.cadquery or a.craft_plan or a.initial_step or a.direct or (src.is_dir() and (src/'initial.py').is_file() and not a.craft and not a.initial):
@@ -439,12 +542,14 @@ def dispatch(src,out,a):
                 if not a.initial_step:raise
                 a.cadquery=None
         if src.is_file():
-            check(not a.direct and not a.benchcad,'Registered direct scene requires cached --cadquery or --initial-step')
-            cfg=json.loads(read(src));views=cfg.get('views',[])
-            for v in views:
-                for k in ('image','mask','depth_npz'):
-                    if k in v:v[k]=str((src.parent/v[k]).resolve())
-            return direct12.run(a.cadquery,views,out/'gear',trusted=cfg.get('camera_calibration')=='trusted',structural_candidate=a.structural_candidate,initial_step=a.initial_step,analysis_only=a.analysis_only,locked_fields=cfg.get('locked_fields'),editable_fields=cfg.get('editable_fields'),numeric=not a.no_numeric,pose=not a.no_pose,max_seconds=a.refine_seconds,structural_ai=a.structural_ai)
+            check(not a.benchcad,'Registered observations are not official four-view BenchCAD mode')
+            cfg=read_registered(src);views=cfg['views']
+            source=a.cadquery
+            if a.direct:
+                check(cfg.get('camera_calibration')=='trusted' and all(v.get('projection')=='orthographic' for v in views),
+                      'Direct generation from registered scenes requires trusted orthographic cameras; use the photo folder for pinhole registration')
+                source=direct12.generate(views,out/'initial.py',execution_repair=a.execution_repair_ai,max_views=a.ai_max_views)
+            return direct12.run(source,views,out/'gear',trusted=cfg.get('camera_calibration')=='trusted',structural_candidate=a.structural_candidate,initial_step=a.initial_step,analysis_only=a.analysis_only,locked_fields=cfg.get('locked_fields'),editable_fields=cfg.get('editable_fields'),numeric=not a.no_numeric,pose=not a.no_pose,max_seconds=a.refine_seconds,structural_ai=a.structural_ai)
         photos=src/'photos' if a.benchcad and (src/'photos').is_dir() else src
         views=prepare(photos,out)
         fit=[v for v in views if v['split']=='fit']
@@ -454,7 +559,7 @@ def dispatch(src,out,a):
             for i,v in enumerate(views):v.update(projection='orthographic',front=FRONTS[i],parallel_scale=.55)
         evidence=None
         if not a.benchcad:
-            cloud=poses(views,a.weights,out)
+            cloud=poses(views,a.weights,out,batch_size=a.vggt_batch_size)
             # Fit-only point cloud summary, relative gauge. Registration uses
             # full fit cloud, audit photo content is never sent to the generator.
             lo,hi=np.quantile(cloud,[.02,.98],axis=0);scale=max(float((hi-lo).max()),1e-10)
@@ -462,7 +567,7 @@ def dispatch(src,out,a):
                       'world_extent_ratios':((hi-lo)/scale).tolist(),
                       'principal_extent_ratios':(lambda x:(x/max(float(x.max()),1e-10)).tolist())(np.sqrt(np.maximum(np.linalg.eigvalsh(np.cov(cloud.T)),0))),
                       'confidence_note':'VGGT fit support fraction; heuristic not calibrated covariance'}
-        source=direct12.generate(fit,out/'initial.py',geometry_evidence=evidence) if a.direct else (a.cadquery or (src/'initial.py' if (src/'initial.py').exists() and not a.initial_step else None))
+        source=direct12.generate(fit,out/'initial.py',geometry_evidence=evidence,execution_repair=a.execution_repair_ai,max_views=a.ai_max_views) if a.direct else (a.cadquery or (src/'initial.py' if (src/'initial.py').exists() and not a.initial_step else None))
         if not a.benchcad:
             from analysis13 import admit
             prepared=admit(step=a.initial_step,source=Path(source).read_text(encoding='utf-8') if source else None)
@@ -479,7 +584,7 @@ def dispatch(src,out,a):
     fit=[v for v in views if v['split']=='fit']
     check(a.craft or (src/'initial.json').is_file() or (src/'plan.json').is_file(),'Missing initial.json or plan.json for offline mode')
     print('Estimating cameras and geometry',flush=True)
-    cloud=poses(views,a.weights,out)
+    cloud=poses(views,a.weights,out,batch_size=a.vggt_batch_size)
     print('Building initial solid',flush=True)
     p,shape=initialize(a,src,out,fit,with_shape=True)
     from direct12 import mesh as native_mesh
