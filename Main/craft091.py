@@ -1,11 +1,4 @@
-"""GEAR-CAD 0.9.1 CRAFT bridge. Run with the GEAR-CAD Python interpreter.
-python craft091.py --self-test
-python craft091.py scene.json output --plan plan.json
-python craft091.py scene.json output --vision
-python craft091.py scene.json output --text "..."
-Only --vision and --text invoke CRAFT online. Supply calibrated fit/audit
-views. CRAFT axes must match the scene. Optional --offset X Y Z is in mm.
-"""
+"""Optional CRAFT converter and worker. CLI delegates to GEAR-CAD 1.3.2."""
 import argparse
 import ast
 import json
@@ -185,98 +178,11 @@ def fixture():
                 final_output="body")
 
 
-def main():
-    cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("scene", nargs="?", type=Path)
-    cli.add_argument("out", nargs="?", type=Path)
-    cli.add_argument("--root", type=Path, default=ROOT/"CRAFT-main")
-    cli.add_argument("--core", type=Path)
-    cli.add_argument("--craft-python", default=sys.executable)
-    cli.add_argument("--offset", type=float, nargs=3, default=[0]*3)
-    cli.add_argument("--steps", type=Path, help="JSON mapping id.parameter to step in mm")
-    choice = cli.add_mutually_exclusive_group(required=True)
-    choice.add_argument("--plan", type=Path)
-    choice.add_argument("--text")
-    choice.add_argument("--vision", action="store_true")
-    choice.add_argument("--self-test", action="store_true")
-    cli.add_argument("--example-dir",type=Path)
-    a = cli.parse_args()
-    core = a.core or next((p for p in [HERE,ROOT/"CORE09",ROOT/"Main"] if (p/"refine09.py").exists()), None)
-    check(core is not None, "Provide --core pointing to the 0.9 CORE directory")
-    sys.path.insert(0, str(core.resolve()))
-    from refine09 import build, run, save, load_views, mesh, render, png
-    root = (a.root/"pipeline").resolve()
-    check((root/"core/schema.py").exists(), "Missing CRAFT pipeline/core/schema.py")
-    if a.self_test:
-        import tempfile
-        from solid09 import camera
-        if a.example_dir:
-            sample=a.example_dir.resolve()
-            sample.mkdir(parents=True,exist_ok=False)
-        else:
-            temp=tempfile.TemporaryDirectory()
-            sample=Path(temp.name)
-        a.out=sample/"out"
-        a.scene=sample/"scene.json"
-        save(sample/"plan.json",fixture())
-        truth = convert(fixture())
-        truth[1]["p"]["r"] = 4.
-        tris = mesh(build(truth))
-        views = []
-        for i,eye in enumerate([[50,-30,90],[-10,42,90],[26,55,82]]):
-            v = camera(eye,[20,15,3])
-            im = render(tris,v)
-            v.update(image=f"{i}.png",mask=f"m{i}.png",group=str(i),split="audit" if i==2 else "fit")
-            (a.scene.parent/v["image"]).write_bytes(png(im))
-            (a.scene.parent/v["mask"]).write_bytes(png((im>0).astype("uint8")*255))
-            views.append(v)
-        save(a.scene,dict(views=views,steps={"hole.r":1}))
-    check(a.scene and a.out, "Provide scene.json and a new output directory")
-    scene = json.loads(read(a.scene))
-    for v in scene["views"]:
-        for k in ("image","mask"):
-            v[k] = str((a.scene.parent/v[k]).resolve())
-    load_views(a.scene,scene)
-    if a.self_test:
-        request = dict(plan=fixture())
-    elif a.plan:
-        request = dict(plan=json.loads(read(a.plan)))
-    elif a.text:
-        request = dict(text=a.text)
-    else:
-        request = dict(images=[v["image"] for v in scene["views"] if v["split"]=="fit"])
-    folder = a.out.resolve()
-    folder.mkdir(parents=True,exist_ok=False)
-    job, dest = folder/"request.json",folder/"native_plan.json"
-    save(job,request)
-    subprocess.run([a.craft_python,str(Path(__file__).resolve()),"_worker",str(root),str(job),str(dest)],
-                   check=True,timeout=1200)
-    initial = convert(json.loads(read(dest)),a.offset)
-    build(initial)
-    scene["initial"] = initial
-    if a.steps:
-        scene["steps"] = json.loads(read(a.steps))
-    keys = {f["id"]+"."+k for f in initial for k in f["p"]}
-    check(set(scene.get("steps",{})) <= keys,"Steps reference unknown fields. See native_plan.json and use --steps")
-    if not scene.get("steps"):
-        print("No numeric steps: baseline export only")
-    save(folder/"registered.json",scene)
-    report = run(folder/"registered.json",folder/"gear")
-    if a.self_test:
-        check(initial[0]["p"]["x"]==20 and initial[1]["p"]["z"]==-2, "Coordinate mismatch")
-        check(report["status"]=="accept", "Synthetic recovery failed")
-        check(abs(report["features"][1]["p"]["r"]-4)<1e-7,"Wrong recovered radius")
-        if a.example_dir: print(report["status"],folder/"gear/result.step")
-        print("Offline native schema, CAD, verification and STEP passed")
-    else:
-        print(report["status"], folder/"gear/result.step")
-        print("GEAR report excludes any CRAFT API calls.")
-
-
 if __name__ == "__main__":
     if len(sys.argv)==5 and sys.argv[1]=="_worker":
         worker(*map(Path,sys.argv[2:]))
     else:
+        from gear10 import main
         main()
 
 

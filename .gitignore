@@ -15,3 +15,11 @@ CRAFT-main/
 GEI45-Old/
 Main/samples/craft091/
 Main/samples/depth/
+
+*.jsonl
+*.zip
+*.pyz
+*.sif
+*.pth
+rollback/
+verification-*/

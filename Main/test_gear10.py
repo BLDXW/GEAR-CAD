@@ -6,7 +6,7 @@ import numpy as np
 import gear10 as g
 from solid09 import camera,render,build,mesh,png
 from craft091 import fixture,convert
-from refine09 import save,run
+from gear10 import save
 
 class InterfaceTests(unittest.TestCase):
     def setUp(self):
@@ -58,28 +58,22 @@ class InterfaceTests(unittest.TestCase):
                 out=self.d/str(mode)
                 args=['gear10.py',str(self.src),'--out',str(out),'--weights',str(self.src/'plan.json'),'--width','40']
                 if mode>=4:args+=['--craft','--craft-root',str(self.d)]
-                if mode==5:args+=['--live']
-                with patch.object(sys,'argv',args),patch.dict(os.environ,GEAR_PROVIDER='openai',OPENAI_API_KEY='dummy',GEAR_MODEL='mock',GEAR_KEY='dummy',GEAR_CHAT_URL='http://localhost/test'),patch.object(g.vg,'predict',self.infer),patch.object(g.subprocess,'run',self.craft),patch.object(g,'provider',return_value={'delta':{}}):
+                if mode==5:args+=['--structural-ai']
+                with patch.object(sys,'argv',args),patch.dict(os.environ,MOONSHOT_API_KEY='dummy',OPENAI_API_KEY='dummy',GEAR_MODEL='mock',GEAR_KEY='dummy',GEAR_CHAT_URL='http://localhost/test'),patch.object(g.vg,'predict',self.infer),patch.object(g.subprocess,'run',self.craft),patch('correction10.request_json',side_effect=AssertionError('locked fields forbid edits')):
                     report=g.main()
                 self.assertTrue((out/'gear/result.step').is_file())
                 self.assertGreater(report['final_score'],.7)
 
+                self.assertTrue(report['analysis_entered'])
+                self.assertEqual(report['additional_api_calls'],0)
     def test_provider(self):
-        # Uneditable stock differs, so fit cannot reach 1 and triggers correction.
-        self.p[0]['p']['w']=41
-        save(self.d/'scene.json',dict(views=self.views,initial=self.p,steps={'hole.h':.1},locked=['plate']))
-        calls=[]
-        def fake(req,images):
-            self.assertEqual(len(images),6)
-            calls.append(1)
-            return {'delta':{'hole.h':.05}}
-        report=run(self.d/'scene.json',self.d/'ai',fake)
-        self.assertEqual(len(calls),3)
-        self.assertFalse(report['errors'])
-        self.assertEqual(report['features'],self.p)
-        report=run(self.d/'scene.json',self.d/'bad',lambda *_:{'delta':{'plate.w':-1}})
-        self.assertTrue(report['errors'])
-        self.assertEqual(report['features'],self.p)
+        save(self.d/'scene.json',dict(views=self.views,initial=self.p,locked_fields=['unknown'],refinement_mode='adaptive11'))
+        with patch('correction10.request_json') as request:
+            report=g.finish(self.d/'scene.json',self.d,type('Args',(),{'structural_ai':True})())
+            request.assert_not_called()
+        self.assertEqual(report['status'],'analysis_only')
+        self.assertTrue(report['analysis_entered'])
+        self.assertEqual((self.d/'gear/result.step').read_bytes(),(self.d/'gear/initial.step').read_bytes())
     def test_chat_transport(self):
         from http.server import BaseHTTPRequestHandler,HTTPServer
         from threading import Thread

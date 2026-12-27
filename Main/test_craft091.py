@@ -1,7 +1,7 @@
 import unittest,tempfile,json
 from pathlib import Path
 from craft091 import convert,fixture
-from refine09 import run,save,build,mesh,render,png
+from gear10 import finish,save,build,mesh,render,png
 from solid09 import camera
 
 class CraftCases(unittest.TestCase):
@@ -32,6 +32,6 @@ class CraftCases(unittest.TestCase):
                 (d/v['mask']).write_bytes(png((im>0).astype('uint8')*255))
                 views.append(v)
             save(d/'scene.json',dict(views=views,initial=initial,steps={'hole.r':1}))
-            report=run(d/'scene.json',d/'out')
+            report=finish(d/'scene.json',d,object())
             self.assertEqual(report['status'],'rollback')
-            self.assertEqual(report['features'],initial)
+            self.assertEqual((d/'gear/result.step').read_bytes(),(d/'gear/initial.step').read_bytes())

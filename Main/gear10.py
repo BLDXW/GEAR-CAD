@@ -1,7 +1,7 @@
 from pathlib import Path
 import argparse, json, os, subprocess, sys
 from craft091 import check,read,convert,fixture
-from correction10 import provider,settings
+from correction10 import settings
 from astra10 import config as ai_config, profile as ai_profile
 from solid09 import camera,png
 HERE=Path(__file__).resolve().parent
@@ -16,7 +16,10 @@ from scipy.spatial.transform import Rotation
 from PIL import Image,ImageOps
 
 CORE=HERE
-import refine09 as flow
+def save(path,data):
+    Path(path).write_text(json.dumps(data,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf8')
+
+
 from solid09 import mesh,build,render
 import vggt_gei as vg
 
@@ -66,7 +69,7 @@ def masks(v):
     return np.asarray(Image.open(v['mask']))>127
 
 
-def poses(views,weights,out):
+def poses(views,weights,out,save_depth=True):
     fit=[v for v in views if v['split']=='fit']
     check(weights.is_file(),'Missing VGGT weights')
     def infer(items):
@@ -80,6 +83,16 @@ def poses(views,weights,out):
         m=cv2.warpAffine(masks(v).astype('uint8'),a[:2],(d.shape[1],d.shape[0]),flags=cv2.INTER_NEAREST)
         good=(m>0)&np.isfinite(d)&(d>0)&np.isfinite(c)&(c>0)
         check(good.sum()>100,'Insufficient depth support')
+        v['confidence']=float(np.clip(good.sum()/max(1,(m>0).sum()),.15,1.))
+        # Preserve only fit-view camera-Z depth and confidence in original
+        # photo coordinates. VGGT affine maps photo -> network pixels.
+        if save_depth:
+            w,h=int(v['width']),int(v['height'])
+            depth_original=cv2.warpAffine(np.where(good,d,0).astype(np.float32),a[:2],(w,h),flags=cv2.INTER_NEAREST|cv2.WARP_INVERSE_MAP)
+            confidence_original=cv2.warpAffine(np.where(good,c,0).astype(np.float32),a[:2],(w,h),flags=cv2.INTER_NEAREST|cv2.WARP_INVERSE_MAP)
+            dp=out/f'depth_fit_{v["group"]}.npz'
+            np.savez_compressed(dp,depth=depth_original,confidence=confidence_original)
+            v.update(depth_npz=str(dp),depth_source='estimated_vggt',depth_scale=1.)
         y,x=np.where(good & (c>=np.median(c[good])))
         xyz=np.column_stack((x,y,np.ones(len(x))))@np.linalg.inv(a@k).T*d[y,x,None]
         clouds.append((xyz-e[:,3])@e[:,:3])
@@ -101,7 +114,7 @@ def poses(views,weights,out):
     for v,k,e in zip(audits,kk[len(fit):],ee[len(fit):]):
         R=e[:,:3]@r.T
         v.update(K=k.tolist(),R=R.tolist(),t=(scale*e[:,3]-R@b).tolist())
-    flow.save(out/'camera_check.json',dict(relative_error=float(err)))
+    save(out/'camera_check.json',dict(relative_error=float(err)))
     return np.concatenate(clouds)
 
 
@@ -112,9 +125,9 @@ def surface(tris):
     return (tris[rng.choice(len(tris),6000,p=area/area.sum())]*rng.dirichlet([1]*3,6000)[:,:,None]).sum(1)
 
 
-def align(points,p,fit):
+def align(points,p,fit,triangles=None):
     # World = s Q CAD + t. Use proper rotations only.
-    tris=mesh(build(p))
+    tris=mesh(build(p)) if triangles is None else triangles
     x=surface(tris)
     y=points[::max(1,len(points)//7000)]
     median=np.median(y,0)
@@ -145,14 +158,21 @@ def align(points,p,fit):
             pool.append((float(np.median(tree.query(s*x@Q.T+t)[0])),s,Q,t))
     def camera(view,s,Q,t):
         R=np.asarray(view['R'])
-        return dict(view,R=(R@Q).tolist(),t=((R@t+view['t'])/s).tolist())
+        cam=dict(view,R=(R@Q).tolist(),t=((R@t+view['t'])/s).tolist())
+        if 'depth_npz' in view:cam['depth_scale']=float(view.get('depth_scale',1.))/float(s)
+        return cam
     best=None
     for _,s,Q,t in sorted(pool,key=lambda a:a[0])[:6]:
         try:
             scores=[]
             for view in fit:
                 mask=masks(view)
-                pred=render(tris,camera(view,s,Q,t))>0
+                cam=camera(view,s,Q,t)
+                if triangles is not None:
+                    from direct12 import render_evidence
+                    cam.update(size=(mask.shape[0],mask.shape[1]),projection='pinhole')
+                    pred=render_evidence(np.asarray(tris),cam)[0]>0
+                else:pred=render(tris,cam)>0
                 scores.append(float((mask&pred).sum()/(mask|pred).sum()))
         except ValueError:continue
         quality=min(scores)
@@ -161,22 +181,12 @@ def align(points,p,fit):
     quality,s,Q,t=best
     return lambda v:camera(v,s,Q,t),dict(min_fit_iou=quality,s=s,Q=Q.tolist(),t=t.tolist())
 
-def defaults(p):
-    steps={}
-    for f in p[1:]:
-        for key in ('r','w','l','h'):
-            if key in f['p']:
-                steps[f['id']+'.'+key]=f['p'][key]*.08
-                if len(steps)>=8:return steps
-    return steps
-
-
-def initialize(args,src,out,fit):
+def initialize(args,src,out,fit,*,with_shape=False):
     if args.craft:
         root=args.craft_root.resolve()/'pipeline'
         check((root/'app.py').is_file(),'CRAFT pipeline not found')
         job=out/'request.json'
-        flow.save(job,dict(images=[v['image'] for v in fit]))
+        save(job,dict(images=[v['image'] for v in fit]))
         dest=out/'native_plan.json'
         subprocess.run([args.craft_python,'-X','utf8',str(CORE/'craft091.py'),'_worker',str(root),str(job),str(dest)],check=True,timeout=int(os.getenv("GEAR_CRAFT_TIMEOUT","1800")))
         p=convert(json.loads(read(dest)))
@@ -191,55 +201,70 @@ def initialize(args,src,out,fit):
         ratio=args.width/p[0]['p']['w']
         for f in p:
             for k in f['p']:f['p'][k]*=ratio
-    build(p)
-    flow.save(out/'initial.json',p)
-    return p
+    shape=build(p)
+    save(out/'initial.json',p)
+    return (p,shape) if with_shape else p
 
 
-def finish(scene,out,args):
+def finish(scene,out,args,shape=None,*,destination=None):
     cfg=json.loads(read(scene))
     if 'initial' not in cfg:
         plan=scene.parent/'plan.json'
         initial=scene.parent/'initial.json'
         check(plan.exists() or initial.exists(),'Select registered.json or place plan.json or initial.json beside scene.json')
         cfg['initial']=json.loads(read(initial)) if initial.exists() else convert(json.loads(read(plan)))
-    check('views' in cfg,'Missing views. Select a 0.9 registered scene, not a legacy plate scene.')
+    cfg.setdefault('views',[])
     for v in cfg['views']:
-        for k in ('image','mask'):
-            v[k]=str((scene.parent/v[k]).resolve())
+        for k in ('image','mask','depth_npz'):
+            if k in v:v[k]=str((scene.parent/v[k]).resolve())
+    cfg['refinement_mode']='native13'
     scene=out/'registered.json'
-    flow.save(scene,cfg)
-    mode=cfg.get('refinement_mode','legacy09')
-    if getattr(args,'legacy_refine',False):mode='legacy09'
-    if mode=='adaptive11':
-        if args.live:raise ValueError('1.1 continuous host does not authorize structural AI; --legacy-refine --live uses the old mechanism')
-        import refine11
-        report=refine11.run(scene,out/'gear')
-    elif mode=='legacy09':
-        report=flow.run(scene,out/'gear',provider if args.live else None)
-    else:raise ValueError('Unknown refinement_mode: '+str(mode))
-    if report['errors']: raise RuntimeError('AI failed; inspect '+str(out/'gear/report.json'))
-    print('Result:',report['status'],'; final fit score',report['final_score'])
-    if report.get('reason'):print('Reason:',report['reason'])
-    if report.get('audit_decision'):print('Audit:',report['audit_decision'])
-    print(out/'gear'/'result.step')
-    return report
-
+    save(scene,cfg)
+    import direct12
+    import cadquery as cq
+    from analysis13 import legacy_plan_source
+    p=cfg['initial'];ip=out/'legacy_initial.step'
+    if shape is None:shape=build(p)
+    codepath=None;mapping={};prepared=None
+    try:
+        code,mapping,model=legacy_plan_source(p,shape=shape,return_model=True)
+        codepath=out/'legacy_parameterized.py';codepath.write_text(code,encoding='utf-8')
+        prepared=(model,dict(status='source_parameterized',attempts=[dict(stage='certified_plan',parameter_count=len(model.fields))]))
+        ip=None
+    except Exception as exc:
+        cq.exporters.export(shape,str(ip))
+        print('Plan replay unavailable, analyzing original STEP:',type(exc).__name__)
+    locked=list(cfg.get('locked_fields',[]))
+    for f in cfg.get('locked',[]):locked.extend(k for k in mapping if k.startswith(f+'.'))
+    editable=cfg.get('editable_fields')
+    if editable is None and 'steps' in cfg:editable=list(cfg['steps'])
+    def mapped(fields):
+        out=[]
+        for k in fields:
+            v=mapping.get(k,k);out.extend(v if isinstance(v,list) else [v])
+        return out
+    locked=mapped(locked);editable=None if editable is None else mapped(editable)
+    return direct12.run(codepath,cfg['views'],destination or out/'gear',trusted=cfg.get('camera_calibration')=='trusted',initial_step=ip,prepared=prepared,
+                        numeric=not getattr(args,'no_numeric',False),pose=not getattr(args,'no_pose',False),locked_fields=locked,editable_fields=editable,analysis_only=getattr(args,'analysis_only',False),max_seconds=getattr(args,'refine_seconds',180),structural_ai=getattr(args,'structural_ai',False),structural_candidate=getattr(args,'structural_candidate',None))
 
 def benchcad_scene(src,out,args):
-    from evidence11 import FRONTS
+    from view_geometry import FRONTS
     check(args.initial is not None and args.initial.is_file(),'Provide --initial path to a GEAR initial.json')
-    check(not args.craft and not args.live and args.width is None and not args.legacy_refine,'BenchCAD mode reuses an existing initial CAD, no API or width override')
+    check(not args.craft and args.width is None,'BenchCAD mode reuses an existing initial CAD, no API or width override')
     photos=src/'photos' if (src/'photos').is_dir() else src
     views=prepare(photos,out)
     check(len(views)==4,'BenchCAD mode requires exactly four official views in order')
     for i,v in enumerate(views):
         check(v['width']==v['height']==256,'Use the official 256x256 BenchCAD views')
         v.update(projection='orthographic',front=FRONTS[i],parallel_scale=.55)
-    p=json.loads(read(args.initial));build(p)
+    p=json.loads(read(args.initial))
     scene=out/'benchcad_registered.json'
-    flow.save(scene,dict(initial=p,views=views,camera_calibration='trusted',refinement_mode='adaptive11',benchmark_protocol='three fit official ortho views; one audit; normalized longest stock X gauge'))
+    save(scene,dict(initial=p,views=views,camera_calibration='trusted',refinement_mode='native13',benchmark_protocol='three fit official ortho views; one audit; normalized longest stock X gauge'))
     report=finish(scene,out,args)
+    return benchcad_evaluate(src,out,args,report)
+
+
+def benchcad_evaluate(src,out,args,report):
     if args.benchcad_source:
         ref=src/'reference/truth.step';iou_path=args.benchcad_source/'benchcad_core/scoring/iou.py'
         check(ref.is_file() and iou_path.is_file(),'Missing evaluation STEP or official BenchCAD scorer')
@@ -248,9 +273,8 @@ def benchcad_scene(src,out,args):
         score=module.iou_step_vs_step;check(score(ref,ref)==1.,'Official scorer failed reference self-test')
         res=out/'gear/result.step';init=out/'gear/initial.step';check(score(res,res)==1. and score(init,init)==1.,'Official scorer failed CAD self-test')
         report['benchmark']=dict(protocol='normalized 64^3 IoU; no rotation alignment; reference opened after audit',initial_iou=score(init,ref),final_iou=score(res,ref))
-        flow.save(out/'gear/report.json',report);print(json.dumps(report['benchmark'],indent=2))
+        save(out/'gear/report.json',report);print(json.dumps(report['benchmark'],indent=2))
     return report
-
 
 def selftest(out,args):
     d=out/'input'
@@ -267,8 +291,8 @@ def selftest(out,args):
         (d/v['image']).write_bytes(png(im))
         (d/v['mask']).write_bytes(png((im>0).astype('uint8')*255))
         views.append(v)
-    flow.save(d/'truth.json',truth)
-    flow.save(scene,dict(initial=convert(fixture()),views=views,steps={'hole.r':1}))
+    save(d/'truth.json',truth)
+    save(scene,dict(initial=convert(fixture()),views=views,steps={'hole.r':1},refinement_mode='native13'))
     cfg=json.loads(read(scene))
     fit=[v for v in cfg['views'] if v['split']=='fit']
     for v in fit:
@@ -283,7 +307,7 @@ def selftest(out,args):
         R=np.array(v['R'])@Q.T
         v.update(R=R.tolist(),t=(scale*np.array(v['t'])-R@shift).tolist())
     mapping,stats=align(world,true,fit)
-    flow.save(out/'registration_test.json',stats)
+    save(out/'registration_test.json',stats)
     check(stats['min_fit_iou']>.75,'Registration self-test failed')
     check(mask_auto(np.pad(np.zeros((32,32,3),np.uint8),((10,10),(10,10),(0,0)),constant_values=255)).sum()==1024,'Mask test')
     check(convert(fixture())[1]['p']['z']==-2,'CRAFT coordinate test')
@@ -292,17 +316,25 @@ def selftest(out,args):
     print('Offline checks passed. Real inference not tested.')
 
 
-def main():
+def main(argv=None):
     cli=argparse.ArgumentParser()
     cli.add_argument('source',type=Path,nargs='?')
     cli.add_argument('--self-test',action='store_true')
-    cli.add_argument('--version',action='version',version='GEAR-CAD 1.1.0-preview')
-    cli.add_argument('--benchcad',action='store_true',help='Known orthographic BenchCAD pilot (no VGGT, no AI)')
+    cli.add_argument('--version',action='version',version='GEAR-CAD 1.3.2-consolidated-research-preview')
+    cli.add_argument('--benchcad',action='store_true',help='Known orthographic BenchCAD cameras, offline by default')
     cli.add_argument('--initial',type=Path,help='Existing initial.json for --benchcad')
     cli.add_argument('--benchcad-source',type=Path,help='Optional official scorer repository, evaluation after model selection only')
-    cli.add_argument('--legacy-refine',action='store_true',help='Explicit compatibility mode: original fixed-stock GEAR 1.0 refinement')
-    cli.add_argument('--craft',action='store_true',help='Send fit photos to configured CRAFT service')
-    cli.add_argument('--live',action='store_true',help='Send fit residuals to configured model on numeric stall')
+    cli.add_argument('--refine-seconds',type=float,default=180,help='Cooperative numeric search budget per model, not a kernel-call kill timeout')
+    cli.add_argument('--no-numeric',action='store_true',help='Disable dimension solving for ablation')
+    cli.add_argument('--no-pose',action='store_true',help='Freeze registered pose for ablation')
+    cli.add_argument('--analysis-only',action='store_true',help='Always report geometry, do not modify shape')
+    cli.add_argument('--initial-step',type=Path,help='Existing valid STEP: analyze then infer exact parameters if possible')
+    cli.add_argument('--craft',action='store_true',help='Optional legacy CRAFT initialization; off by default')
+    cli.add_argument('--direct',action='store_true',help='Explicitly authorize one direct CadQuery generation call')
+    cli.add_argument('--cadquery',type=Path,help='Offline CadQuery source, use new native parameter host')
+    cli.add_argument('--structural-ai',action='store_true',help='Explicitly authorize at most one additional localized AI edit request after numeric evidence routing')
+    cli.add_argument('--structural-candidate',type=Path,help='Optional offline candidate; only considered when deterministic routing permits')
+    cli.add_argument('--craft-plan',type=Path,help='Optional cached CRAFT IR, compile to generic CadQuery without paid API')
     cli.add_argument('--width',type=float,help='Measured base box X width in mm')
     cli.add_argument('--weights',type=Path,default=ROOT/'weights/model.pt')
     cli.add_argument('--craft-root',type=Path,default=ROOT/'CRAFT-main')
@@ -310,13 +342,13 @@ def main():
     cli.add_argument('--out',type=Path)
     cli.add_argument('--provider',choices=['kimi','openai'],help='Default kimi; can also set GEAR_PROVIDER')
     cli.add_argument('--model',help='Provider model ID; default selected provider flagship')
-    if len(sys.argv)==1:
+    if argv is None and len(sys.argv)==1:
         import tkinter as tk
         from tkinter import filedialog,messagebox,simpledialog
         root=tk.Tk()
         root.withdraw()
-        mode=simpledialog.askinteger("GEAR-CAD 1.1 preview",
-            "1  离线自检（建议首次运行）\n2  已标定 0.9 工程\n3  照片 + 本地 plan.json 或 initial.json\n4  照片 + Kimi / Astra 初建\n5  旧版兼容：Kimi / Astra 初建及 AI 纠错\n输入模式编号",
+        mode=simpledialog.askinteger("GEAR-CAD 1.3.2 research preview",
+            "1  离线自检（建议首次运行）\n2  已标定 工程\n3  照片 + 本地 plan.json 或 initial.json\n4  照片 + Kimi 直接 CadQuery 初建\n5  可选 CRAFT 初建\n输入模式编号",
             initialvalue=1,minvalue=1,maxvalue=5,parent=root)
         if mode is None:return
         if mode==1:sys.argv.append('--self-test')
@@ -325,13 +357,13 @@ def main():
                   else filedialog.askdirectory(parent=root,title='选择零件照片文件夹'))
             if not path:return
             sys.argv.append(path)
-            if mode>=3:
+            if mode in (3,5):
                 width=simpledialog.askfloat("尺度","矩形基体 X 方向实测宽度（毫米）。取消则沿用模型估计尺寸。",parent=root,minvalue=.0001)
                 if width is not None:sys.argv.extend(['--width',str(width)])
             if mode>=4:
-                if not messagebox.askyesno('确认联网','拟合照片将交给配置的 CRAFT 服务。模式 5 还会向纠错服务发送拟合图、预测图、参数和评分。可能产生 API 费用。继续？',parent=root):return
-                sys.argv.append('--craft')
-            if mode==5:sys.argv.extend(['--live','--legacy-refine'])
+                if not messagebox.askyesno('确认联网','拟合照片将交给配置的 AI 服务。模式4为直接CadQuery，模式5使用CRAFT初建。可能产生API费用。继续？',parent=root):return
+                sys.argv.append('--direct' if mode==4 else '--craft')
+                if messagebox.askyesno('可选AI结构纠错','只在数值算法不能解释局部多视角残差时，允许额外1次AI结构纠错请求？',default='no',parent=root):sys.argv.append('--structural-ai')
             if mode>=4:
                 provider_name,model,_,keyvar=ai_profile()
                 if not os.getenv(keyvar):
@@ -340,25 +372,104 @@ def main():
                     os.environ[keyvar]=secret.strip()
                     del secret
         root.destroy()
-    a=cli.parse_args()
+    cli.add_argument('--legacy-refine','--adaptive11',action='store_true',dest='old_mode',help=argparse.SUPPRESS)
+    cli.add_argument('--live',action='store_true',help=argparse.SUPPRESS)
+    a=cli.parse_args(argv)
+    if a.old_mode or a.live:
+        print('Compatibility flags use 1.3.2. Extra AI requires --structural-ai.',file=sys.stderr)
+    if not 1<=a.refine_seconds<=3600:cli.error('--refine-seconds must be in [1,3600]')
+    if (a.direct or a.cadquery or a.craft_plan or a.initial_step) and (a.craft or a.width is not None):cli.error('Direct native host cannot use CRAFT, legacy AI correction, or box-only width override')
+    if sum(bool(x) for x in (a.direct,a.cadquery,a.craft_plan))>1:cli.error('Choose exactly one direct initialization source')
+    if a.analysis_only and (a.direct or a.craft or a.structural_ai):cli.error('analysis-only requires an existing model; no paid or legacy edit mode')
     if a.provider:os.environ['GEAR_PROVIDER']=a.provider
     if a.model:os.environ['GEAR_PROVIDER_MODEL']=a.model
-    if a.live and not a.legacy_refine:
-        if a.benchcad:cli.error('--benchcad cannot use --live')
-        print('Compatibility: --live uses legacy09 AI correction, not adaptive11.',flush=True);a.legacy_refine=True
-    if a.craft:ai_config()
-    if a.live:settings()
+    if a.benchcad and a.craft:cli.error('Use --craft-plan for a cached BenchCAD plan or --direct for authorized generation')
+    if a.benchcad and a.initial and (a.cadquery or a.initial_step or a.craft_plan or a.direct):cli.error('Conflicting BenchCAD initial inputs')
+    if a.craft or a.direct:ai_config()
+    if a.structural_ai:settings()
 
     out=(a.out or HERE/'results'/datetime.datetime.now().strftime('gear10_%Y%m%d_%H%M%S_%f')).resolve()
     out.mkdir(parents=True,exist_ok=False)
     print('Output',out,flush=True)
-    if a.craft or a.live:
+    if a.craft or a.direct or a.structural_ai:
         os.environ['GEAR_USAGE_LOG']=str(out/'api_usage.jsonl')
     if a.self_test:
-        check(not a.craft and not a.live,'Self-test is offline')
+        check(not a.craft and not a.direct and not a.structural_ai,'Self-test is offline')
         return selftest(out,a)
-    check(a.source is not None,'Choose a photo folder or 0.9 scene.json')
+    check(a.source is not None,'Choose a photo folder or registered scene.json')
     src=a.source.resolve()
+    try:
+        return dispatch(src,out,a)
+    except Exception as exc:
+        # A failed camera or image stage cannot authorize an edit. Still
+        # inspect any available local solid and preserve the original STEP.
+        if (out/'gear').exists() or not src.is_dir() or (a.direct and not (out/'initial.py').exists()):raise
+        import direct12
+        source=next((f for f in (out/'initial.py',a.cadquery,src/'initial.py')
+                     if f and f.is_file() and (f!=src/'initial.py' or not (a.initial_step or a.initial or a.craft or a.direct))),None)
+        if source or a.initial_step:
+            report=direct12.run(source,[],out/'gear',initial_step=a.initial_step,analysis_only=True)
+        else:
+            plan=next((f for f in (out/'initial.json',a.initial,src/'initial.json',src/'plan.json')
+                       if f and f.is_file() and (f.parent!=src or not (a.craft or a.direct))),None)
+            if not plan:raise
+            initial=json.loads(read(plan))
+            if plan.name=='plan.json':initial=convert(initial)
+            scene=out/'unregistered.json'
+            save(scene,dict(initial=initial,views=[]))
+            report=finish(scene,out,argparse.Namespace(analysis_only=True))
+        report['input_failure']=type(exc).__name__+': '+str(exc)[:180]
+        save(out/'gear/report.json',report)
+        print('Analysis only, initial shape retained:',report['input_failure'],file=sys.stderr)
+        return report
+
+
+def dispatch(src,out,a):
+    # Generator-independent native host. A cached source always takes the
+    # offline path; a paid request is never inferred from missing files.
+    if a.cadquery or a.craft_plan or a.initial_step or a.direct or (src.is_dir() and (src/'initial.py').is_file() and not a.craft and not a.initial):
+        import direct12
+        if a.craft_plan:
+            from craft_native12 import to_cadquery
+            a.cadquery=out/'craft_initial.py'
+            ir=read(a.craft_plan);(out/'native_plan.json').write_text(ir,encoding='utf-8')
+            try:a.cadquery.write_text(to_cadquery(json.loads(ir)),encoding='utf-8')
+            except Exception as exc:
+                save(out/'craft_conversion_report.json',dict(status='unsupported',reason=type(exc).__name__+': '+str(exc)[:180]))
+                if not a.initial_step:raise
+                a.cadquery=None
+        if src.is_file():
+            check(not a.direct and not a.benchcad,'Registered direct scene requires cached --cadquery or --initial-step')
+            cfg=json.loads(read(src));views=cfg.get('views',[])
+            for v in views:
+                for k in ('image','mask','depth_npz'):
+                    if k in v:v[k]=str((src.parent/v[k]).resolve())
+            return direct12.run(a.cadquery,views,out/'gear',trusted=cfg.get('camera_calibration')=='trusted',structural_candidate=a.structural_candidate,initial_step=a.initial_step,analysis_only=a.analysis_only,locked_fields=cfg.get('locked_fields'),editable_fields=cfg.get('editable_fields'),numeric=not a.no_numeric,pose=not a.no_pose,max_seconds=a.refine_seconds,structural_ai=a.structural_ai)
+        photos=src/'photos' if a.benchcad and (src/'photos').is_dir() else src
+        views=prepare(photos,out)
+        fit=[v for v in views if v['split']=='fit']
+        if a.benchcad:
+            from view_geometry import FRONTS
+            check(len(views)==4,'BenchCAD requires four views')
+            for i,v in enumerate(views):v.update(projection='orthographic',front=FRONTS[i],parallel_scale=.55)
+        evidence=None
+        if not a.benchcad:
+            cloud=poses(views,a.weights,out)
+            # Fit-only point cloud summary, relative gauge. Registration uses
+            # full fit cloud, audit photo content is never sent to the generator.
+            lo,hi=np.quantile(cloud,[.02,.98],axis=0);scale=max(float((hi-lo).max()),1e-10)
+            evidence={'center':((lo+hi)/2).tolist(),'size':scale,
+                      'world_extent_ratios':((hi-lo)/scale).tolist(),
+                      'principal_extent_ratios':(lambda x:(x/max(float(x.max()),1e-10)).tolist())(np.sqrt(np.maximum(np.linalg.eigvalsh(np.cov(cloud.T)),0))),
+                      'confidence_note':'VGGT fit support fraction; heuristic not calibrated covariance'}
+        source=direct12.generate(fit,out/'initial.py',geometry_evidence=evidence) if a.direct else (a.cadquery or (src/'initial.py' if (src/'initial.py').exists() and not a.initial_step else None))
+        if not a.benchcad:
+            from analysis13 import admit
+            prepared=admit(step=a.initial_step,source=Path(source).read_text(encoding='utf-8') if source else None)
+            mapping,stats=align(cloud,None,fit,triangles=direct12.mesh(prepared[0].initial))
+            save(out/'alignment.json',stats);views=[mapping(v) for v in views]
+        report=direct12.run(source,views,out/'gear',prepared=None if a.benchcad else prepared,trusted=a.benchcad,structural_candidate=a.structural_candidate,initial_step=a.initial_step,analysis_only=a.analysis_only,numeric=not a.no_numeric,pose=not a.no_pose,max_seconds=a.refine_seconds,structural_ai=a.structural_ai)
+        return benchcad_evaluate(src,out,a,report) if a.benchcad else report
     if a.benchcad:return benchcad_scene(src,out,a)
     if src.is_file():
         check(not a.craft and a.width is None,'Use a photo folder for CRAFT or width override')
@@ -370,28 +481,22 @@ def main():
     print('Estimating cameras and geometry',flush=True)
     cloud=poses(views,a.weights,out)
     print('Building initial solid',flush=True)
-    p=initialize(a,src,out,fit)
-    transform,stats=align(cloud,p,fit)
+    p,shape=initialize(a,src,out,fit,with_shape=True)
+    from direct12 import mesh as native_mesh
+    transform,stats=align(cloud,p,fit,triangles=native_mesh(shape))
     stats.update(scale_source='measured stock width' if a.width else 'initial CAD dimensions; not independently measured',
-                 craft_requested=a.craft,correction_enabled=a.live,craft_usage='api_usage.jsonl' if a.craft else 'disabled')
-    flow.save(out/'alignment.json',stats)
+                 craft_requested=a.craft,correction_enabled=a.structural_ai,craft_usage='api_usage.jsonl' if a.craft else 'disabled')
+    save(out/'alignment.json',stats)
     scene=out/'registered.json'
     cfg=dict(initial=p,views=[transform(v) for v in views])
-    if a.legacy_refine:
-        steps=json.loads(read(src/'steps.json')) if (src/'steps.json').exists() else defaults(p)
-        fields={f['id']+'.'+key for f in p[1:] for key in f['p']}
-        check(set(steps)<=fields,'Unknown or locked field in steps.json')
-        cfg.update(refinement_mode='legacy09',locked=[p[0]['id']],steps=steps)
-        if not steps:print('No editable dimensions, baseline export only. AI disabled.')
-    else:
-        cfg.update(refinement_mode='adaptive11',camera_calibration='estimated',camera_source='VGGT plus CAD registration')
-        if (src/'steps.json').exists():
-            steps=json.loads(read(src/'steps.json'));check(isinstance(steps,dict),'steps.json must be a mapping');cfg['editable_fields']=list(steps)
-        if (src/'locked_fields.json').exists():
-            locked=json.loads(read(src/'locked_fields.json'));check(isinstance(locked,list) and all(isinstance(x,str) for x in locked),'locked_fields.json must be a list');cfg['locked_fields']=locked
-    flow.save(scene,cfg)
+    cfg.update(refinement_mode='native13',camera_calibration='estimated',camera_source='VGGT plus CAD registration')
+    if (src/'steps.json').exists():
+        steps=json.loads(read(src/'steps.json'));check(isinstance(steps,dict),'steps.json must be a mapping');cfg['editable_fields']=list(steps)
+    if (src/'locked_fields.json').exists():
+        locked=json.loads(read(src/'locked_fields.json'));check(isinstance(locked,list) and all(isinstance(x,str) for x in locked),'locked_fields.json must be a list');cfg['locked_fields']=locked
+    save(scene,cfg)
     print('Searching and auditing',flush=True)
-    return finish(scene,out,a)
+    return finish(scene,out,a,shape)
 
 
 if __name__=='__main__':
