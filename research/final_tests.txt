@@ -1,0 +1,112 @@
+test_adaptive_budget_reports (test_adaptive14.Adaptive14.test_adaptive_budget_reports) ... ok
+test_budget_route_is_not_structure (test_adaptive14.Adaptive14.test_budget_route_is_not_structure) ... ok
+test_depth_cannot_disappear_to_avoid_loss (test_adaptive14.Adaptive14.test_depth_cannot_disappear_to_avoid_loss) ... ok
+test_optional_execution_retry_bounded (test_adaptive14.Adaptive14.test_optional_execution_retry_bounded) ... ok
+test_safe_canonicalization_and_admission (test_adaptive14.Adaptive14.test_safe_canonicalization_and_admission) ... ok
+test_bad_source_step_fallback_and_analysis_only (test_analysis13.Analysis13Tests.test_bad_source_step_fallback_and_analysis_only) ... ok
+test_complex_step_always_analysed (test_analysis13.Analysis13Tests.test_complex_step_always_analysed) ... ok
+test_coupled_slot_legacy (test_analysis13.Analysis13Tests.test_coupled_slot_legacy) ... ok
+test_face_evidence (test_analysis13.Analysis13Tests.test_face_evidence) ... ok
+test_helper_argument_discovery (test_analysis13.Analysis13Tests.test_helper_argument_discovery) ... ok
+test_inverse_exact (test_analysis13.Analysis13Tests.test_inverse_exact) ... ok
+test_legacy_equivalence (test_analysis13.Analysis13Tests.test_legacy_equivalence) ... ok
+test_numeric_analysis_without_audit_never_commits (test_analysis13.Analysis13Tests.test_numeric_analysis_without_audit_never_commits) ... ok
+test_zero_coordinate_free (test_analysis13.Analysis13Tests.test_zero_coordinate_free) ... ok
+test_certified_replay_reuses_original_shape (test_cleanup142.Cleanup.test_certified_replay_reuses_original_shape) ... ok
+test_scene_loader (test_cleanup142.Cleanup.test_scene_loader) ... ok
+test_segmented_attribution_matches_reference (test_cleanup142.Cleanup.test_segmented_attribution_matches_reference) ... ok
+test_shared_pose_transform_equivalence (test_cleanup142.Cleanup.test_shared_pose_transform_equivalence) ... ok
+test_source_mode_uses_native_unless_requested (test_cleanup142.Cleanup.test_source_mode_uses_native_unless_requested) ... ok
+test_estimated_depth_gauge_and_confidence (test_consolidated13.Consolidated.test_estimated_depth_gauge_and_confidence) ... ok
+test_metric_depth_reveals_blind_depth_error (test_consolidated13.Consolidated.test_metric_depth_reveals_blind_depth_error) ... ok
+test_pinhole_depth_in_numeric_authorization (test_consolidated13.Consolidated.test_pinhole_depth_in_numeric_authorization) ... ok
+test_single_render_cache_and_no_stale_pose (test_consolidated13.Consolidated.test_single_render_cache_and_no_stale_pose) ... ok
+test_track_id_and_ambiguity (test_consolidated13.Consolidated.test_track_id_and_ambiguity) ... ok
+test_conflict (test_craft091.CraftCases.test_conflict) ... ok
+test_refuse_rotation (test_craft091.CraftCases.test_refuse_rotation) ... ok
+test_union_translation (test_craft091.CraftCases.test_union_translation) ... ok
+test_discrete_lock (test_direct12.Native.test_discrete_lock) ... ok
+test_gate (test_direct12.Native.test_gate) ... ok
+test_geometry_replay (test_direct12.Native.test_geometry_replay) ... ok
+test_invalid_source (test_direct12.Native.test_invalid_source) ... ok
+test_native_craft_rotation (test_direct12.Native.test_native_craft_rotation) ... ok
+test_numeric_shape (test_direct12.Native.test_numeric_shape) ... ok
+test_observability (test_direct12.Native.test_observability) ... ok
+test_pose_and_export (test_direct12.Native.test_pose_and_export) ... ok
+test_ring_and_blind (test_direct12.Native.test_ring_and_blind) ... ok
+test_safe_helper (test_direct12.Native.test_safe_helper) ... ok
+test_chat_transport (test_gear10.InterfaceTests.test_chat_transport) ... 127.0.0.1 - - [29/Dec/2026 16:54:43] "POST /v1/chat/completions HTTP/1.1" 200 -
+ok
+Output C:\Users\wwh95\AppData\Local\Temp\tmp_q5yrhjc\3
+Estimating cameras and geometry
+Building initial solid
+Searching and auditing
+Output C:\Users\wwh95\AppData\Local\Temp\tmp_q5yrhjc\4
+Estimating cameras and geometry
+Building initial solid
+Searching and auditing
+Output C:\Users\wwh95\AppData\Local\Temp\tmp_q5yrhjc\5
+Estimating cameras and geometry
+Building initial solid
+Searching and auditing
+test_photos (test_gear10.InterfaceTests.test_photos) ... ok
+test_provider (test_gear10.InterfaceTests.test_provider) ... ok
+Output C:\Users\wwh95\AppData\Local\Temp\tmpbntslr0o\results\gear10_20261229_165520_861053
+test_gui_uses_native_craft_only (test_migration.Migration.test_gui_uses_native_craft_only) ... ok
+Output C:\Users\wwh95\AppData\Local\Temp\tmpytgc4q6s\out
+test_missing_photos_preserves_valid_model (test_migration.Migration.test_missing_photos_preserves_valid_model) ... Analysis only, initial shape retained: ValueError: Use 4 to 64 distinct photos in a dedicated folder
+ok
+test_old_flags_do_not_authorize_ai (test_migration.Migration.test_old_flags_do_not_authorize_ai) ... Compatibility flags use 1.5.0-dev. Extra AI requires --structural-ai.
+Output C:\Users\wwh95\AppData\Local\Temp\tmptvtar1oh\out
+ok
+test_registered_adapters (test_migration.Migration.test_registered_adapters) ... ok
+test_block_projection_matches_dense (test_multiview14.MultiView.test_block_projection_matches_dense) ... ok
+test_chunk_fit_and_audit_gauge (test_multiview14.MultiView.test_chunk_fit_and_audit_gauge) ... ok
+test_dense_authority_and_local_gain (test_multiview14.MultiView.test_dense_authority_and_local_gain) ... ok
+test_depth_sample_coordinates (test_multiview14.MultiView.test_depth_sample_coordinates) ... ok
+test_direction_and_no_audit_read (test_multiview14.MultiView.test_direction_and_no_audit_read) ... ok
+Output C:\Users\wwh95\AppData\Local\Temp\tmpbk900lil\output
+test_generator_budget_and_native_entry (test_multiview14.MultiView.test_generator_budget_and_native_entry) ... ok
+test_prepare_49_and_4_split (test_multiview14.MultiView.test_prepare_49_and_4_split) ... ok
+test_small_benchmark_unchanged (test_multiview14.MultiView.test_small_benchmark_unchanged) ... ok
+test_voxel_selection_prefers_new_surface (test_multiview14.MultiView.test_voxel_selection_prefers_new_surface) ... ok
+test_active_information (test_native15.Evidence.test_active_information) ... ok
+test_duplicate_rays (test_native15.Evidence.test_duplicate_rays) ... ok
+test_nearest_surface (test_native15.Evidence.test_nearest_surface) ... ok
+test_split_immutable (test_native15.Evidence.test_split_immutable) ... ok
+test_fail_closed (test_native15.Plans.test_fail_closed) ... ok
+test_merge_and_retry (test_native15.Plans.test_merge_and_retry) ... ok
+test_resume_budget_and_filter (test_native15.Plans.test_resume_budget_and_filter) ... ok
+test_literal_polyline_preserves_shared_edge (test_native15.ProfileAndViewDesign.test_literal_polyline_preserves_shared_edge) ... ok
+test_model_based_view (test_native15.ProfileAndViewDesign.test_model_based_view) ... ok
+test_filter_is_not_a_callable (test_native15.SafePrograms.test_filter_is_not_a_callable) ... ok
+test_graph_list_dependencies (test_native15.SafePrograms.test_graph_list_dependencies) ... ok
+test_nested_closure_data_and_controls (test_native15.SafePrograms.test_nested_closure_data_and_controls) ... ok
+test_scoring_path_not_imported (test_native15.SafePrograms.test_scoring_path_not_imported) ... ok
+test_untrusted_syntax (test_native15.SafePrograms.test_untrusted_syntax) ... ok
+test_default_offline_integrated (test_observation13.Unified.test_default_offline_integrated) ... ok
+test_direct_generator_uses_fit_geometry_only (test_observation13.Unified.test_direct_generator_uses_fit_geometry_only) ... ok
+test_estimated_camera_cannot_explain_structure_by_default (test_observation13.Unified.test_estimated_camera_cannot_explain_structure_by_default) ... ok
+test_face_attribution (test_observation13.Unified.test_face_attribution) ... ok
+test_full_mock_closed_loop (test_observation13.Unified.test_full_mock_closed_loop) ... ok
+test_heldout_contradiction_blocks_mock_patch (test_observation13.Unified.test_heldout_contradiction_blocks_mock_patch) ... ok
+test_illegal_oversized_edit (test_observation13.Unified.test_illegal_oversized_edit) ... ok
+test_local_patch_and_route_guard (test_observation13.Unified.test_local_patch_and_route_guard) ... ok
+test_same_visibility_raster (test_observation13.Unified.test_same_visibility_raster) ... ok
+test_shared_rows_and_nuisance (test_observation13.Unified.test_shared_rows_and_nuisance) ... ok
+test_single_view_mode_denied (test_observation13.Unified.test_single_view_mode_denied) ... ok
+test_finite_conditional_profile_moves_visible_blind_depth (test_observation14.JointEvidence14.test_finite_conditional_profile_moves_visible_blind_depth) ... ok
+test_geometric_symmetry_not_silhouette_symmetry (test_observation14.JointEvidence14.test_geometric_symmetry_not_silhouette_symmetry) ... ok
+test_large_pose_needs_discriminating_evidence (test_observation14.JointEvidence14.test_large_pose_needs_discriminating_evidence) ... ok
+test_metric_single_view_authority (test_observation14.JointEvidence14.test_metric_single_view_authority) ... ok
+test_profile_distinguishes_flat_monotone_bounded (test_observation14.JointEvidence14.test_profile_distinguishes_flat_monotone_bounded) ... ok
+test_correction_http_with_official_config (test_provider10.ProviderTests.test_correction_http_with_official_config) ... ok
+test_key_isolation (test_provider10.ProviderTests.test_key_isolation) ... ok
+test_kimi_normalizer (test_provider10.ProviderTests.test_kimi_normalizer) ... ok
+test_mock_sdk_and_budget (test_provider10.ProviderTests.test_mock_sdk_and_budget) ... ok
+test_openai_settings (test_provider10.ProviderTests.test_openai_settings) ... ok
+
+----------------------------------------------------------------------
+Ran 88 tests in 157.993s
+
+OK

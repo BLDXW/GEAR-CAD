@@ -1,0 +1,2 @@
+Output D:\GEAR-CAD-next\results\selfcheck
+Offline checks passed. Real inference not tested.

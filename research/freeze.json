@@ -1,0 +1,13 @@
+{
+  "commit": "8b4a51f47c60f54b84754d8d45dadbdac4fa4e5f",
+  "source_fingerprint": "6a0159a5bb6c3dca8e72328185271d4b42073634ed93c23f89126e491ada12f8",
+  "files": 2332,
+  "hashes": {
+    "checksums.json": "7f3c182371d1dd7e2738351912a671ecebd6c50d4c32358aa2f23e867f0c4c30",
+    "outputs.jsonl": "49645132f7e3d6a9ddd862e5c5ea4e13b9c792791a576b75056f8d526fda6742",
+    "requests.jsonl": "f49e7dd7887200a461f5d1ce9953f0dba4e84b84d49d880b30972ac74fd1ae6f",
+    "GEAR142.zip": "957680c534471e7d19a83e13487453fcd1921d81d6a8effafbacd7d5c99b0d0a",
+    "GEAR106_final_reports.tar.gz": "229ae73412914e67f13d9c14a06a98ee20b43c2629bf370f7c0d71abc1f83bcd",
+    "observations/manifest.json": "47a929a20d4bbb58624b901b68c3723eb71334dc80141ae22b08657d5aee5faa"
+  }
+}

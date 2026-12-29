@@ -3,15 +3,14 @@
 if __name__ == "__main__":
     import os, sys
     from pathlib import Path
-    release = os.environ.get("GEAR_VERSION", "1.4.2")
+    release = os.environ.get("GEAR_VERSION", "1.5.0-dev")
     if release == "1.3.2":
         script = Path(__file__).resolve().parents[1] / "baseline132" / Path(__file__).name
         os.execv(sys.executable, [sys.executable, "-X", "utf8", str(script), *sys.argv[1:]])
-    if release != "1.4.2":
-        raise SystemExit("GEAR_VERSION must be 1.4.2 or 1.3.2")
+    if release != "1.5.0-dev":
+        raise SystemExit("GEAR_VERSION must be 1.5.0-dev or 1.3.2")
 
 import argparse
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -47,9 +46,7 @@ def preflight(data, source, case, *, standalone=True):
     src = data / "cases" / case
     if not standalone:
         return src
-    spec = importlib.util.spec_from_file_location("official_iou", source / "benchcad_core/scoring/iou.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    score = gear10.verified_scorer(source / "benchcad_core/scoring/iou.py")
     ref = src / "reference/truth.step"
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
@@ -57,7 +54,7 @@ def preflight(data, source, case, *, standalone=True):
         step = path / "fixture.step"
         cq.exporters.export(build(convert(fixture())), str(step))
         for obj in (step, ref):
-            if module.iou_step_vs_step(obj, obj) != 1:
+            if score(obj, obj) != 1:
                 raise RuntimeError("STEP self-IoU failed")
     print("PREFLIGHT_OK", case, "106 cases, 424 images, STEP self-IoU 1", flush=True)
     return src

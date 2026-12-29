@@ -1,0 +1,57 @@
+[
+  {
+    "family": "standoff",
+    "fields": 16,
+    "admission": {
+      "status": "source_parameterized",
+      "attempts": [
+        {
+          "stage": "source_parameter_graph",
+          "parameter_count": 16
+        }
+      ]
+    },
+    "certificate": {
+      "symmetric_difference": 0.0,
+      "volume": 44208.726393567034,
+      "relative_difference": 0.0,
+      "topology_equal": true
+    }
+  },
+  {
+    "family": "u_bolt",
+    "fields": 0,
+    "admission": {
+      "status": "pose_and_analysis_only",
+      "attempts": [
+        {
+          "stage": "source_parameter_graph",
+          "reason": "ValueError: source STEP mismatch"
+        },
+        {
+          "stage": "deterministic_execution_repair",
+          "reason": "Unsupported: No deterministic syntax-convention repair available"
+        },
+        {
+          "stage": "inverse_brep",
+          "status": "no_certified_parameterization",
+          "candidates": [
+            {
+              "kind": "cylinder",
+              "equivalent": false
+            },
+            {
+              "kind": "cylinder",
+              "equivalent": false
+            },
+            {
+              "kind": "cylinder",
+              "equivalent": false
+            }
+          ]
+        }
+      ]
+    },
+    "certificate": null
+  }
+]

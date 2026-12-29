@@ -2,7 +2,7 @@
 Dataset CAD is interpreted through a geometry-only AST whitelist, never exec/eval.
 Unsupported reference programs are recorded without changing the manifest.
 """
-import argparse,ast,hashlib,importlib.util,json,math,operator,os,re,subprocess,sys,time,zipfile
+import ast,math,operator,re
 from pathlib import Path
 
 METHODS=set('''box cylinder sphere circle ellipse rect polygon extrude twistExtrude revolve sweep loft cutBlind cutThruAll cutEach hole cboreHole cskHole union cut intersect combine add translate rotate mirror mirrorX mirrorY transformed center faces edges vertices solids shells wires workplane workplaneFromTagged tag pushPoints rarray polarArray move moveTo line lineTo hLine vLine hLineTo vLineTo polarLine polarLineTo radiusArc sagittaArc threePointArc tangentArcPoint spline splineApprox polyline slot2D close wire offset2D fillet chamfer shell clean end first last item all val vals newObject toPending section consolidateWires sortWires combineSolids cutToFace extrudeUntil fuse located moved scale copy translate rotate Faces Edges Vertices Wires Solids Shells addVertex addEdge addWire assembleEdges fix makeSolid faceFromWire offset chamfer2D fillet2D assemble rectangle trapezoid regularPolygon segment arc finalize reset face hull select delete addFace pushPoints mirrorAboutPlane placeSketch'''.split())
@@ -20,13 +20,56 @@ class _Return(Exception):
 class GeometryInterpreter:
     def __init__(self):
         import cadquery as cq
-        self.cq=cq;self.vars={};self.functions={};self.depth=0;self.math_aliases={};self.limit=200000;self.geometry_types=tuple(x for x in (getattr(cq,k,None) for k in ('Workplane','Shape','Sketch','Vector','Plane','Location','Matrix')) if isinstance(x,type));self.alias='cq'
+        self.cq=cq;self.vars={};self.functions={};self.depth=0;self.math_aliases={};self.limit=200000;self.alloc=120000;self.cad_calls=2500;self.geometry_types=tuple(x for x in (getattr(cq,k,None) for k in ('Workplane','Shape','Sketch','Vector','Plane','Location','Matrix')) if isinstance(x,type));self.alias='cq'
     def tick(self):
         self.limit-=1
         if self.limit<0:raise Unsupported('AST operation budget exceeded')
+    def charge(self,n):
+        self.alloc-=n
+        if self.alloc<0:raise Unsupported('Collection allocation budget')
+    def extend_data(self,dst,values):
+        if type(dst)!=list or type(values) not in (tuple,list,range) or len(dst)+len(values)>30000:
+            raise Unsupported('List mutation limit')
+        # Refuse cyclic containers, including indirect aliases. Charge the walk.
+        pending=list(values)
+        while pending:
+            self.tick()
+            x=pending.pop()
+            if x is dst:raise Unsupported('List cycle')
+            if type(x) in (tuple,list,dict):
+                self.charge(len(x))
+                pending.extend(x.values() if type(x)==dict else x)
+        self.charge(len(values))
+        dst.extend(values)
+    def filter_shapes(self,obj,node):
+        # Interpret just a scalar predicate, never construct a Python callback.
+        a=node.args
+        if not isinstance(obj,self.cq.Workplane) or len(a.args)!=1 or a.defaults or a.vararg or a.kwarg or a.kwonlyargs or a.posonlyargs:
+            raise Unsupported('Invalid shape predicate')
+        name=a.args[0].arg
+        if name.startswith('_') or name in ('cq','math'):raise Unsupported('Predicate name')
+        for n in ast.walk(node.body):
+            if isinstance(n,ast.Call):
+                f=n.func
+                if isinstance(f,ast.Name) and f.id=='abs' and not n.keywords:continue
+                if isinstance(f,ast.Attribute) and f.attr=='Center' and isinstance(f.value,ast.Name) and f.value.id==name and not n.args and not n.keywords:continue
+                raise Unsupported('Non-scalar predicate')
+        old=self.vars
+        try:
+            keep=[]
+            for x in obj.vals():
+                if not isinstance(x,self.cq.Shape):raise Unsupported('Expected shape')
+                self.vars={k:v for k,v in old.items() if type(v) in (int,float,bool)}
+                self.vars[name]=x
+                ok=self.expr(node.body)
+                if type(ok)!=bool:raise Unsupported('Boolean predicate required')
+                if ok:keep.append(x)
+            return obj.newObject(keep)
+        finally:self.vars=old
     def checked(self,x):
         if type(x) in (int,float) and (not math.isfinite(x) or abs(x)>1e8):raise Unsupported('Numeric expression out of range')
         if isinstance(x,(list,tuple,range,str,dict)) and len(x)>30000:raise Unsupported('Expression collection too large')
+        if type(x) in (list,tuple,dict):self.charge(len(x))
         return x
     def name(self,n):
         if not isinstance(n,ast.Name) or n.id.startswith('_') or n.id in ('cq','cadquery','math'):raise Unsupported('Invalid assignment target')
@@ -42,7 +85,14 @@ class GeometryInterpreter:
         if isinstance(n,ast.Name) and n.id in self.vars:return self.vars[n.id]
         if isinstance(n,ast.Attribute) and isinstance(n.value,ast.Name) and n.value.id=='math' and n.attr in ('pi','e','tau'):return getattr(math,n.attr)
         if isinstance(n,(ast.Tuple,ast.List)):
-            a=[self.expr(i) for i in n.elts];return tuple(a) if isinstance(n,ast.Tuple) else a
+            a=[]
+            for el in n.elts:
+                if isinstance(el,ast.Starred):self.extend_data(a,self.expr(el.value))
+                else:a.append(self.expr(el))
+            return self.checked(tuple(a) if isinstance(n,ast.Tuple) else a)
+        if isinstance(n,ast.Attribute) and n.attr in ('x','y','z'):
+            obj=self.expr(n.value)
+            if isinstance(obj,self.cq.Vector):return self.checked(getattr(obj,n.attr))
         if isinstance(n,ast.Dict):return {self.expr(k):self.expr(v) for k,v in zip(n.keys,n.values)}
         if isinstance(n,ast.UnaryOp) and type(n.op) in (ast.USub,ast.UAdd,ast.Not):
             x=self.expr(n.operand);return self.checked(-x if isinstance(n.op,ast.USub) else +x if isinstance(n.op,ast.UAdd) else not x)
@@ -53,14 +103,32 @@ class GeometryInterpreter:
             return self.checked(OPS[type(n.op)](a,b))
         if isinstance(n,ast.Compare):
             a=self.expr(n.left)
-            for op,b in zip(n.ops,n.comparators):
+            left=n.left
+            for op,right in zip(n.ops,n.comparators):
+                check_none=any(isinstance(item,ast.Constant) and item.value is None for item in (left,right))
+                left=right
+                b=self.expr(right)
+                if isinstance(op,(ast.Is,ast.IsNot)) and check_none:
+                    if (a is b)!=isinstance(op,ast.Is):return False
+                    a=b
+                    continue
+                if isinstance(op,(ast.In,ast.NotIn)) and type(b) in (tuple,list,range) and type(a) in (int,float,str,bool):
+                    if not all(type(v) in (int,float,str,bool) for v in b):raise Unsupported('Scalar membership')
+                    if (a in b)!=isinstance(op,ast.In):return False
+                    a=b
+                    continue
                 if type(op) not in COMP:raise Unsupported('Comparison')
-                b=self.expr(b)
+                if type(a) not in (int,float,str,bool,type(None)) or type(b) not in (int,float,str,bool,type(None)):
+                    raise Unsupported('Scalar comparison required')
                 if not COMP[type(op)](a,b):return False
                 a=b
             return True
         if isinstance(n,ast.IfExp):return self.expr(n.body if self.expr(n.test) else n.orelse)
-        if isinstance(n,ast.BoolOp):return (all if isinstance(n.op,ast.And) else any)(self.expr(x) for x in n.values)
+        if isinstance(n,ast.BoolOp):
+            for item in n.values:
+                val=self.expr(item)
+                if bool(val)!=isinstance(n.op,ast.And):break
+            return val
         if isinstance(n,ast.Subscript):
             obj=self.expr(n.value)
             if not isinstance(obj,(list,tuple,dict)):raise Unsupported('Subscript not a data collection')
@@ -84,7 +152,21 @@ class GeometryInterpreter:
         if isinstance(n,ast.Call):
             f=n.func
             if any(k.arg is None or k.arg.startswith('_') for k in n.keywords):raise Unsupported('Call unpack/private keywords')
-            a=[self.expr(x) for x in n.args];kw={k.arg:self.expr(k.value) for k in n.keywords}
+            if isinstance(f,ast.Attribute):
+                self.cad_calls-=1
+                if self.cad_calls<0:raise Unsupported('Method budget')
+                if f.attr=='filter' and len(n.args)==1 and isinstance(n.args[0],ast.Lambda) and not n.keywords:
+                    return self.filter_shapes(self.expr(f.value),n.args[0])
+            a=[]
+            for x in n.args:
+                if isinstance(x,ast.Starred):
+                    seq=self.expr(x.value)
+                    if type(seq) not in (tuple,list) or len(seq)>16:raise Unsupported('Argument expansion')
+                    a.extend(seq)
+                else:a.append(self.expr(x))
+            if len(a)+len(n.keywords)>64:raise Unsupported('Argument limit')
+            kw={k.arg:self.expr(k.value) for k in n.keywords}
+            if len(kw)!=len(n.keywords):raise Unsupported('Duplicate keyword')
             if isinstance(f,ast.Name):
                 if f.id in self.math_aliases:return self.checked(getattr(math,self.math_aliases[f.id])(*a,**kw))
                 if f.id in self.functions:
@@ -94,6 +176,9 @@ class GeometryInterpreter:
                         result=range(*a,**kw)
                         if len(result)>2000:raise Unsupported('Range limit')
                         return result
+                    if f.id in ('sum','min','max','zip','enumerate','list','tuple'):
+                        for arg in a:
+                            if type(arg) in (list,tuple,range,str,dict):self.charge(len(arg))
                     result=PURE[f.id](*a,**kw)
                     if f.id in ('zip','enumerate'):result=list(result)
                     return self.checked(result)
@@ -107,6 +192,20 @@ class GeometryInterpreter:
                     c=f.value.attr
                     if c in CQ_FACTORY and f.attr in CQ_FACTORY[c]:return getattr(getattr(self.cq,c),f.attr)(*a,**kw)
                     if c=='selectors' and f.attr in SEL:return getattr(self.cq.selectors,f.attr)(*a,**kw)
+                if f.attr in ('append','extend') and len(a)==1 and not kw:
+                    self.extend_data(self.expr(f.value),a if f.attr=='append' else a[0])
+                    return None
+                if f.attr=='Center' and not a and not kw:
+                    obj=self.expr(f.value)
+                    if isinstance(obj,self.cq.Shape):return obj.Center()
+                if f.attr in ('rarray','polarArray','polygon','regularPolygon'):
+                    counts={'rarray':((2,'xCount'),(3,'yCount')),'polarArray':((3,'count'),),'polygon':((0,'nSides'),),'regularPolygon':((1,'n'),)}
+                    size=1
+                    for i,k in counts[f.attr]:
+                        v=a[i] if i<len(a) else kw.get(k,1)
+                        if type(v)!=int or not 1<=v<=2000:raise Unsupported('Array size')
+                        size*=v
+                    if size>2000:raise Unsupported('Array size')
                 if f.attr in METHODS:
                     obj=self.expr(f.value)
                     if isinstance(obj,self.geometry_types):return self.checked(getattr(obj,f.attr)(*a,**kw))
@@ -114,30 +213,36 @@ class GeometryInterpreter:
         raise Unsupported('Non-whitelisted expression: '+type(n).__name__)
     def safe_function(self,name,args,kwargs):
         if self.depth>=12:raise Unsupported('Function call depth limit')
-        f=self.functions[name];params=[x.arg for x in f.args.args];old=self.vars;scope=dict(old)
+        f,closure,functions,defaults=self.functions[name]
+        params=[x.arg for x in f.args.args];old=self.vars;scope=dict(closure)
+        previous=self.functions
         if len(args)>len(params) or any(k not in params or k in params[:len(args)] for k in kwargs):raise Unsupported('Invalid function arguments')
         bound=dict(zip(params,args));bound.update(kwargs)
-        for k,value in zip(params[len(params)-len(f.args.defaults):],f.args.defaults):
-            if k not in bound:bound[k]=self.expr(value)
+        for k,value in defaults.items():bound.setdefault(k,value)
         if set(bound)!=set(params):raise Unsupported('Missing function argument')
-        scope.update(bound);self.depth+=1;self.vars=scope
+        scope.update(bound);self.depth+=1;self.vars=scope;self.functions=dict(functions)
         try:
             for stmt in f.body:self.stmt(stmt)
         except _Return as r:return r.value
-        finally:self.depth-=1;self.vars=old
+        finally:self.depth-=1;self.vars=old;self.functions=previous
         return None
     def stmt(self,s):
         self.tick()
         if isinstance(s,ast.FunctionDef):
-            if self.depth or s.decorator_list or s.args.posonlyargs or s.args.vararg or s.args.kwarg or s.args.kwonlyargs or s.name.startswith('_') or s.name in PURE or s.name in ('cq','math','show_object') or s.name in self.functions:raise Unsupported('Unsupported function declaration')
+            if s.decorator_list or s.args.posonlyargs or s.args.vararg or s.args.kwarg or s.args.kwonlyargs or s.name.startswith('_') or s.name in PURE or s.name in ('cq','math','show_object') or s.name in self.functions:raise Unsupported('Unsupported function declaration')
             if any(a.arg.startswith('_') or a.arg in ('cq','math') for a in s.args.args):raise Unsupported('Invalid function argument')
-            self.functions[s.name]=s;return
+            params=[a.arg for a in s.args.args]
+            if len(set(params))!=len(params):raise Unsupported('Duplicate argument')
+            defaults={k:self.expr(v) for k,v in zip(params[len(params)-len(s.args.defaults):],s.args.defaults)}
+            self.functions[s.name]=(s,self.vars,self.functions,defaults)
+            return
         if isinstance(s,ast.Return):
             if not self.depth:raise Unsupported('Return outside function')
             raise _Return(self.expr(s.value) if s.value else None)
         if isinstance(s,ast.AnnAssign):
             if s.value is None:raise Unsupported('Missing annotated value')
             self.assign(s.target,self.expr(s.value));return
+        if self.depth and isinstance(s,(ast.Import,ast.ImportFrom)):raise Unsupported('Function imports')
         if isinstance(s,ast.Import):
             for a in s.names:
                 if a.name=='cadquery' and a.asname=='cq':continue
@@ -160,7 +265,8 @@ class GeometryInterpreter:
         if isinstance(s,ast.For) and not s.orelse:
             it=self.expr(s.iter)
             if not isinstance(it,(list,tuple,range)) or len(it)>1000:raise Unsupported('Loop limit')
-            for v in it:
+            for i,v in enumerate(it):
+                if i>=1000:raise Unsupported('Growing loop')
                 self.assign(s.target,v)
                 for b in s.body:self.stmt(b)
             return
@@ -169,8 +275,9 @@ class GeometryInterpreter:
             return
         raise Unsupported('Non-whitelisted statement: '+type(s).__name__)
     def run(self,code):
-        if len(code)>2_000_000:raise Unsupported('Reference code too large')
+        if len(code)>200_000:raise Unsupported('Reference code too large')
         tree=ast.parse(code)
+        if sum(1 for _ in ast.walk(tree))>30000:raise Unsupported('AST size')
         for s in tree.body:self.stmt(s)
         if 'result' not in self.vars:raise Unsupported('No result variable')
         obj=self.vars['result'];obj=obj.val() if isinstance(obj,self.cq.Workplane) else obj

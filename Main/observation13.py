@@ -330,3 +330,139 @@ class EvidenceFrame:
                 linked.sort(key=lambda x:-abs(x['alignment']));face['continuous_parameter_links']=linked[:8]
         return dict(eligible=eligible,reason=reason,strong_groups=strong_groups,camera_supported=camera_supported,
                     continuous_rank=last.get('rank',0),continuous_unexplained_fraction=last.get('unexplained_fraction'),unidentifiable_local_parameters=sorted(blocked),profile_unresolved_parameters=sorted(unresolved),continuous_convergence=convergence,**loc)
+
+def robust_channels(view,state):
+    """Unexplained pixels outside a one-pixel segmentation/edge band."""
+    def unmatched(a,b):
+        near=cv2.dilate(b.astype('uint8'),np.ones((3,3),np.uint8))>0
+        return int((a&~near).sum())
+    m,o=state['mask'],view.mask
+    far=(unmatched(m,o)+unmatched(o,m))/max(1,int((m|o).sum()))
+    a,b=state['inner'],view.inner
+    inner=(unmatched(a,b)+unmatched(b,a))/max(1,int(a.sum()+b.sum())) if b.sum()>=8 else 0.
+    return far,inner,float((m^o).sum()/max(1,(m|o).sum())-far)
+
+
+def axis_count(views,indices):
+    """An orthographic silhouette cannot distinguish opposite viewing rays."""
+    from view_geometry import basis
+    axes=[]
+    for j in indices:
+        d=basis(views[j].v['front'])[2]
+        if not any(abs(d@a)>math.cos(math.radians(5)) for a in axes):axes.append(d)
+    return len(axes)
+
+
+def band_evidence(views,oldmesh,oldR,newmesh,newR):
+    # Positive = improvement. Keep mask and inner edge separate.
+    gains=[]
+    for v in views:
+        a=robust_channels(v,v.evaluate(oldmesh,oldR))
+        b=robust_channels(v,v.evaluate(newmesh,newR))
+        gains.append(np.subtract(a,b))
+    g=np.asarray(gains)
+    return dict(mask=float(g[:,0].mean()),edge=float(g[:,1].mean()),
+                band=float(g[:,2].mean()),worst_mask=float(g[:,0].min()),
+                axes=axis_count(views,np.flatnonzero(g[:,0]>.002)),
+                per_view=g.tolist())
+
+
+def band_guard(fit,audit,oldmesh,newmesh,R):
+    f=band_evidence(fit,oldmesh,np.eye(3),newmesh,R)
+    a=band_evidence(audit,oldmesh,np.eye(3),newmesh,R)
+    # Edge disagreement and far silhouette deterioration are independent
+    # vetoes. Subpixel gains alone are unreliable under raster quantization.
+    reasons=[]
+    if a['worst_mask']<-.004 or f['worst_mask']<-.012:reasons.append('resolved_contour_loss')
+    if min(a['edge'],f['edge'])<-.05 and max(a['mask'],f['mask'])<.015:
+        reasons.append('interior_contradiction')
+    if f['axes']<2 and f['edge']<.025 and a['mask']<.002 and a['edge']<.025:
+        reasons.append('no_independent_resolved_gain')
+    # Stress the same frozen candidate under stroke-width uncertainty at
+    # original resolution. A one-pixel erosion is a nuisance hypothesis,
+    # never an alternative mask chosen to maximize the candidate's score.
+    stress=[]
+    for label,vs in (('fit',fit),('audit',audit)):
+        delta=[]
+        for v in vs:
+            if v.original_size<=128:continue
+            high=View(v.v,maxsize=256,cache_size=0)
+            target=cv2.erode(high.mask.astype('uint8'),np.ones((3,3),np.uint8))>0
+            if target.sum()<.5*high.mask.sum():continue
+            def mismatch(t,r):
+                m=high.evaluate(t,r)['mask']
+                return float((m^target).sum()/max(1,int((m|target).sum())))
+            delta.append(mismatch(oldmesh,np.eye(3))-mismatch(newmesh,R))
+        if delta:stress.append(dict(split=label,gain=float(np.mean(delta)),worst=min(delta)))
+    if any(x['gain']<-.004 for x in stress):reasons.append('boundary_uncertainty')
+    return dict(allowed=not reasons,reasons=reasons,fit=f,audit=a,stroke_test=stress)
+
+
+def rank_observations(information,candidates,*,ridge=.015,limit=1):
+    """SightCAD adapter. Each candidate provides a whitened Jacobian on
+    *the same ordered fields*, optional nuisance columns and visibility
+    weights for each row. No observed pixels, CAD truth or audit scores.
+    """
+    H=np.asarray(information,float)
+    if H.ndim!=2 or H.shape[0]!=H.shape[1] or not len(H) or not np.isfinite(H).all() or not np.allclose(H,H.T) or np.linalg.eigvalsh(H)[0]<-1e-9 or not ridge>0:
+        raise ValueError('invalid information')
+    H=H+ridge**2*np.eye(len(H))
+    pending={}
+    for c in candidates:
+        if c.get('split')=='audit':raise ValueError('reserved view')
+        if c.get('feasible',True) is not True:continue
+        key=str(c['id'])
+        J=np.asarray(c['jacobian'],float);cost=float(c.get('cost',1))
+        if key in pending or J.ndim!=2 or J.shape[1]!=len(H) or not np.isfinite(J).all() or not np.isfinite(cost) or cost<=0:raise ValueError('invalid candidate')
+        w=np.asarray(c.get('visibility',np.ones(len(J))),float)
+        if w.shape!=(len(J),) or not np.isfinite(w).all() or np.any((w<0)|(w>1)):raise ValueError('invalid visibility')
+        A=np.sqrt(w)[:,None]
+        N=np.asarray(c.get('nuisance',np.empty((len(J),0))),float)
+        if N.ndim!=2 or N.shape[0]!=len(J) or not np.isfinite(N).all():raise ValueError('invalid nuisance')
+        B,_,_=project_nuisance(A*J,A*N)
+        pending[key]=(B.T@B,cost)
+    picked=[]
+    for _ in range(min(limit,len(pending))):
+        logdet=np.linalg.slogdet(H)[1]
+        merit,key=max(((np.linalg.slogdet(H+B)[1]-logdet)/cost,k) for k,(B,cost) in pending.items())
+        if merit<1e-8:break
+        H=H+pending.pop(key)[0]
+        picked.append(dict(id=key,gain_per_cost=float(merit),weakest=float(np.linalg.eigvalsh(H)[0])))
+    return picked
+
+
+def recommend_orthographic(model,information,candidates,*,limit=1,size=64,h=.035):
+    """Offline next-view design at a frozen fit linearization. Render hypothetical
+    silhouette sensitivities, not held-out pixels. External planners own feasibility.
+    """
+    from direct12 import ortho,posed_triangles
+    import hashlib
+    if not 32<=size<=128 or not 0<h<=.1:raise ValueError('invalid probing scale')
+    names=[a[0] for a in model.fields]
+    if names!=information['host_fields'] or hashlib.sha256(model.source.encode()).hexdigest()!=information['source_sha256']:
+        raise ValueError('different CAD parameterization')
+    if information['frame']!='fit_linearization':raise ValueError('expected fit frame')
+    R=np.asarray(information['rotation']);q=np.asarray(information['at_parameters'])
+    active=[names.index(k) for k in information['fields']]
+    if len(active)>24 or not active:raise ValueError('invalid active block')
+    eligible=[]
+    for c in candidates:
+        if c.get('split')=='audit' or any(k in c for k in ('image','mask','depth_npz')):raise ValueError('expected hypothetical cameras only')
+        if c.get('feasible') is not True:continue
+        d=np.asarray(c['front'],float)
+        if d.shape!=(3,) or not np.isfinite(d).all() or np.linalg.norm(d)<1e-8:raise ValueError('invalid direction')
+        eligible.append(c)
+    if not eligible:return []
+    probes=[]
+    for j in active:
+        d=np.zeros_like(q,dtype=float);d[j]=h
+        probes.append([posed_triangles(mesh(model.build(q+sign*d)),R,True) for sign in (1,-1)])
+    designs=[]
+    for c in eligible:
+        view=dict(size=(size,size),front=c['front'],parallel_scale=c.get('parallel_scale',.55))
+        def mask(t):
+            return cv2.GaussianBlur((ortho(t,view)>0).astype(np.float32),(5,5),1.).ravel()/size
+        jac=np.column_stack([(mask(plus)-mask(minus))/(2*h) for plus,minus in probes])
+        designs.append(dict(id=c['id'],jacobian=jac,cost=c.get('cost',1.),
+                            visibility=c.get('visibility',np.ones(size*size))))
+    return rank_observations(information['matrix'],designs,ridge=information['ridge'],limit=limit)

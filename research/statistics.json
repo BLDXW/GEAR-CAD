@@ -1,0 +1,223 @@
+{
+  "all": {
+    "n": 66,
+    "group": {
+      "改善": 36,
+      "退化": 12,
+      "持平": 18
+    },
+    "initial": 0.603505,
+    "final": 0.645454,
+    "delta": 0.041949,
+    "parameters": 8.727273,
+    "fit_gain": 0.051869,
+    "audit_gain": 0.049135,
+    "seconds": 132.605667,
+    "renders": 690.848485,
+    "timeout": 34,
+    "route": 21,
+    "pose_ambiguous": 11,
+    "negative_rho": 9,
+    "partial": 7,
+    "no_fields": 2,
+    "rotated": 34,
+    "profiles": 41,
+    "aligned_up": 31,
+    "outcome": {
+      "numerical_update_committed": 47,
+      "no_authorized_update": 10,
+      "audit_or_fit_rollback": 6,
+      "pose_only_committed": 3
+    }
+  },
+  "改善": {
+    "n": 36,
+    "group": {
+      "改善": 36
+    },
+    "initial": 0.519491,
+    "final": 0.630966,
+    "delta": 0.111475,
+    "parameters": 9.777778,
+    "fit_gain": 0.085499,
+    "audit_gain": 0.083084,
+    "seconds": 141.568917,
+    "renders": 803.75,
+    "timeout": 22,
+    "route": 10,
+    "pose_ambiguous": 5,
+    "negative_rho": 8,
+    "partial": 3,
+    "no_fields": 0,
+    "rotated": 25,
+    "profiles": 22,
+    "aligned_up": 26,
+    "outcome": {
+      "numerical_update_committed": 35,
+      "pose_only_committed": 1
+    }
+  },
+  "持平": {
+    "n": 18,
+    "group": {
+      "持平": 18
+    },
+    "initial": 0.663571,
+    "final": 0.663565,
+    "delta": -5e-06,
+    "parameters": 7.388889,
+    "fit_gain": 0.000126,
+    "audit_gain": 4.6e-05,
+    "seconds": 115.206278,
+    "renders": 413.611111,
+    "timeout": 7,
+    "route": 7,
+    "pose_ambiguous": 4,
+    "negative_rho": 0,
+    "partial": 3,
+    "no_fields": 2,
+    "rotated": 1,
+    "profiles": 9,
+    "aligned_up": 0,
+    "outcome": {
+      "no_authorized_update": 10,
+      "audit_or_fit_rollback": 6,
+      "numerical_update_committed": 1,
+      "pose_only_committed": 1
+    }
+  },
+  "退化": {
+    "n": 12,
+    "group": {
+      "退化": 12
+    },
+    "initial": 0.765447,
+    "final": 0.661747,
+    "delta": -0.1037,
+    "parameters": 7.583333,
+    "fit_gain": 0.02859,
+    "audit_gain": 0.020923,
+    "seconds": 131.815,
+    "renders": 768.0,
+    "timeout": 5,
+    "route": 4,
+    "pose_ambiguous": 2,
+    "negative_rho": 1,
+    "partial": 1,
+    "no_fields": 0,
+    "rotated": 8,
+    "profiles": 10,
+    "aligned_up": 5,
+    "outcome": {
+      "numerical_update_committed": 11,
+      "pose_only_committed": 1
+    }
+  },
+  "timeout": {
+    "n": 34,
+    "group": {
+      "改善": 22,
+      "持平": 7,
+      "退化": 5
+    },
+    "initial": 0.58016,
+    "final": 0.635356,
+    "delta": 0.055196,
+    "parameters": 11.764706,
+    "fit_gain": 0.051373,
+    "audit_gain": 0.049678,
+    "seconds": 194.435941,
+    "renders": 670.617647,
+    "timeout": 34,
+    "route": 0,
+    "pose_ambiguous": 9,
+    "negative_rho": 6,
+    "partial": 7,
+    "no_fields": 0,
+    "rotated": 20,
+    "profiles": 15,
+    "aligned_up": 21,
+    "outcome": {
+      "numerical_update_committed": 25,
+      "audit_or_fit_rollback": 3,
+      "no_authorized_update": 4,
+      "pose_only_committed": 2
+    }
+  },
+  "route": {
+    "n": 21,
+    "group": {
+      "退化": 4,
+      "改善": 10,
+      "持平": 7
+    },
+    "initial": 0.590609,
+    "final": 0.614448,
+    "delta": 0.023839,
+    "parameters": 5.190476,
+    "fit_gain": 0.064245,
+    "audit_gain": 0.058865,
+    "seconds": 63.779333,
+    "renders": 825.047619,
+    "timeout": 0,
+    "route": 21,
+    "pose_ambiguous": 0,
+    "negative_rho": 2,
+    "partial": 0,
+    "no_fields": 0,
+    "rotated": 9,
+    "profiles": 21,
+    "aligned_up": 5,
+    "outcome": {
+      "numerical_update_committed": 15,
+      "no_authorized_update": 3,
+      "audit_or_fit_rollback": 3
+    }
+  },
+  "stop": {
+    "n": 76,
+    "completion": 536473,
+    "reasoning": 516765,
+    "nonreasoning": 19708,
+    "content_chars": 54765,
+    "complexity": 11.7522,
+    "visible_quantiles": [
+      81.0,
+      220.0,
+      444.5,
+      744.0
+    ]
+  },
+  "length": {
+    "n": 30,
+    "completion": 360000,
+    "reasoning": 359946,
+    "nonreasoning": 54,
+    "content_chars": 0,
+    "complexity": 11.0003,
+    "visible_quantiles": [
+      0.0,
+      3.0,
+      3.0,
+      3.0
+    ]
+  },
+  "quartiles": [
+    [
+      27,
+      10
+    ],
+    [
+      27,
+      9
+    ],
+    [
+      26,
+      7
+    ],
+    [
+      26,
+      4
+    ]
+  ]
+}

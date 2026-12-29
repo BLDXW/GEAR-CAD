@@ -1,0 +1,22 @@
+{
+  "l_bracket": {
+    "initial.step": "1304c2bd79b0c59fceed8240f0da32deb1aa13fc710cae2b71b54eb77ae6b085",
+    "result.step": "1304c2bd79b0c59fceed8240f0da32deb1aa13fc710cae2b71b54eb77ae6b085",
+    "report.json": "779a2961d2b3fc9b29047ec82189e5f2437e0c571d21c3d01cb2a9e79dd9dbce"
+  },
+  "rect_frame": {
+    "initial.step": "c349dac898df974504573b348a0c2b1ce4ea8b8e652b518d95e9cc870907fa30",
+    "result.step": "84714a98d90c570290a375da1a6fe181e4b56426b289eaa030c06d022c2b90ef",
+    "report.json": "32447c4fede6a41422b398351d0de4cdcd9e23d05dc1a83c5d18aef38cd3fffa"
+  },
+  "t_pipe_fitting": {
+    "initial.step": "2b9edd0304c077e2308dcd3cfba6b83ee428cb791a8ae1aaa033d21837329f11",
+    "result.step": "17a5ab24c9e87350d5a0c2abf2054a38ce1a99f6e7928634554a88c625225879",
+    "report.json": "5d811776b93f9c7d24aa5273295bf51edad6dd98e209837fdfcee4344373c573"
+  },
+  "u_channel": {
+    "initial.step": "9a082efb6568dd2599f2004046a59790cb2cf12b77c95d3ae43fdf508edebf23",
+    "result.step": "68936e2ecea8e459b1b098c9fb31c606d0524f913b643d41d7a576c21ce56239",
+    "report.json": "c78f6e1f9210882b60289d0bbc7653507e829d762477c871af7527d140c7d966"
+  }
+}

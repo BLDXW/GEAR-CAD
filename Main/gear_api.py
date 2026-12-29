@@ -1,10 +1,11 @@
 """GEAR-CAD public Python interface. Inputs and outputs use pathlib paths."""
 from gear10 import main
+from observation13 import rank_observations, recommend_orthographic
 from direct12 import run, ParametricCAD
 from analysis13 import admit, analyze
 
-__version__ = "1.4.2"
-__all__ = ["run_scene", "main", "run", "admit", "analyze", "ParametricCAD", "__version__"]
+__version__ = "1.5.0-dev"
+__all__ = ["recommend_orthographic", "rank_observations", "run_scene", "main", "run", "admit", "analyze", "ParametricCAD", "__version__"]
 
 def run_scene(scene_path, out, provider=None, **options):
     """Registered feature-plan adapter. Never invoke a legacy delta provider."""

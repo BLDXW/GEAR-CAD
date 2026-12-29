@@ -1,0 +1,74 @@
+{
+  "stem": "l_bracket_000433_s20260507",
+  "status": "paired",
+  "runs": [
+    {
+      "variant": "fixed",
+      "argv": [
+        "D:\\GEAR106-freeze\\observations\\cases\\l_bracket_000433_s20260507\\photos",
+        "--benchcad",
+        "--cadquery",
+        "D:\\GEAR106-freeze\\reports\\cases\\l_bracket_000433_s20260507\\initial_code.py",
+        "--initial-step",
+        "D:\\GEAR106-freeze\\reports\\cases\\l_bracket_000433_s20260507\\initial.step",
+        "--refine-seconds",
+        "180",
+        "--analysis-only"
+      ]
+    },
+    {
+      "variant": "pose",
+      "argv": [
+        "D:\\GEAR106-freeze\\observations\\cases\\l_bracket_000433_s20260507\\photos",
+        "--benchcad",
+        "--cadquery",
+        "D:\\GEAR106-freeze\\reports\\cases\\l_bracket_000433_s20260507\\initial_code.py",
+        "--initial-step",
+        "D:\\GEAR106-freeze\\reports\\cases\\l_bracket_000433_s20260507\\initial.step",
+        "--refine-seconds",
+        "180",
+        "--no-numeric"
+      ]
+    },
+    {
+      "variant": "shape",
+      "argv": [
+        "D:\\GEAR106-freeze\\observations\\cases\\l_bracket_000433_s20260507\\photos",
+        "--benchcad",
+        "--cadquery",
+        "D:\\GEAR106-freeze\\reports\\cases\\l_bracket_000433_s20260507\\initial_code.py",
+        "--initial-step",
+        "D:\\GEAR106-freeze\\reports\\cases\\l_bracket_000433_s20260507\\initial.step",
+        "--refine-seconds",
+        "180",
+        "--no-pose"
+      ]
+    },
+    {
+      "variant": "joint",
+      "argv": [
+        "D:\\GEAR106-freeze\\observations\\cases\\l_bracket_000433_s20260507\\photos",
+        "--benchcad",
+        "--cadquery",
+        "D:\\GEAR106-freeze\\reports\\cases\\l_bracket_000433_s20260507\\initial_code.py",
+        "--initial-step",
+        "D:\\GEAR106-freeze\\reports\\cases\\l_bracket_000433_s20260507\\initial.step",
+        "--refine-seconds",
+        "180"
+      ]
+    },
+    {
+      "variant": "short",
+      "argv": [
+        "D:\\GEAR106-freeze\\observations\\cases\\l_bracket_000433_s20260507\\photos",
+        "--benchcad",
+        "--cadquery",
+        "D:\\GEAR106-freeze\\reports\\cases\\l_bracket_000433_s20260507\\initial_code.py",
+        "--initial-step",
+        "D:\\GEAR106-freeze\\reports\\cases\\l_bracket_000433_s20260507\\initial.step",
+        "--refine-seconds",
+        "60"
+      ]
+    }
+  ]
+}

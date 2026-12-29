@@ -2,12 +2,12 @@
 if __name__ == "__main__":
     import os, sys
     from pathlib import Path
-    release = os.environ.get("GEAR_VERSION", "1.4.2")
+    release = os.environ.get("GEAR_VERSION", "1.5.0-dev")
     if release == "1.3.2":
         script = Path(__file__).resolve().parents[1] / "baseline132" / Path(__file__).name
         os.execv(sys.executable, [sys.executable, "-X", "utf8", str(script), *sys.argv[1:]])
-    if release != "1.4.2":
-        raise SystemExit("GEAR_VERSION must be 1.4.2 or 1.3.2")
+    if release != "1.5.0-dev":
+        raise SystemExit("GEAR_VERSION must be 1.5.0-dev or 1.3.2")
 
 from pathlib import Path
 import argparse, json, os, subprocess, sys
@@ -344,13 +344,21 @@ def benchcad_scene(src,out,args):
     return benchcad_evaluate(src,out,args,report)
 
 
+def verified_scorer(path):
+    # Never import Python from a dataset or caller-supplied source directory.
+    from benchcad_core.scoring.iou import iou_step_vs_step
+    local=HERE/'benchcad_core/scoring/iou.py'
+    if Path(path).read_bytes().replace(b'\r\n',b'\n')!=local.read_bytes().replace(b'\r\n',b'\n'):
+        raise ValueError('Scorer differs from bundled implementation')
+    return iou_step_vs_step
+
+
 def benchcad_evaluate(src,out,args,report):
     if args.benchcad_source:
         ref=src/'reference/truth.step';iou_path=args.benchcad_source/'benchcad_core/scoring/iou.py'
         check(ref.is_file() and iou_path.is_file(),'Missing evaluation STEP or official BenchCAD scorer')
-        import importlib.util
-        spec=importlib.util.spec_from_file_location('official_benchcad_iou',iou_path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
-        score=module.iou_step_vs_step;check(score(ref,ref)==1.,'Official scorer failed reference self-test')
+        score=verified_scorer(iou_path)
+        check(score(ref,ref)==1.,'Official scorer failed reference self-test')
         res=out/'gear/result.step';init=out/'gear/initial.step';check(score(res,res)==1. and score(init,init)==1.,'Official scorer failed CAD self-test')
         report['benchmark']=dict(protocol='normalized 64^3 IoU; no rotation alignment; reference opened after audit',initial_iou=score(init,ref),final_iou=score(res,ref))
         save(out/'gear/report.json',report);print(json.dumps(report['benchmark'],indent=2))
@@ -396,11 +404,25 @@ def selftest(out,args):
     print('Offline checks passed. Real inference not tested.')
 
 
+def generation_views(views):
+    # With only four photographs, one is held out from the numerical solver
+    # but shared with initial generation, as in the frozen Batch protocol.
+    # Do not mutate the original role assignments.
+    if len(views)==4 and sum(v.get('split')=='fit' for v in views)==3:
+        return [dict(v,split='fit',generation_shared=v['split']=='audit') for v in views]
+    if sum(v.get('split')=='fit' for v in views)<4:
+        raise ValueError('Direct generation needs four usable views')
+    return views
+
 def main(argv=None):
-    cli=argparse.ArgumentParser()
+    args=sys.argv[1:] if argv is None else argv
+    if args and args[0]=='batch':
+        from batch_generation import main as batch_main
+        return batch_main(args[1:])
+    cli=argparse.ArgumentParser(epilog='Use gear10.py batch --help for offline generation plans and resume.')
     cli.add_argument('source',type=Path,nargs='?')
     cli.add_argument('--self-test',action='store_true')
-    cli.add_argument('--version',action='version',version='GEAR-CAD 1.4.2-native-cleanup-preview')
+    cli.add_argument('--version',action='version',version='GEAR-CAD 1.5.0-dev')
     cli.add_argument('--benchcad',action='store_true',help='Known orthographic BenchCAD cameras, offline by default')
     cli.add_argument('--initial',type=Path,help='Existing initial.json for --benchcad')
     cli.add_argument('--benchcad-source',type=Path,help='Optional official scorer repository, evaluation after model selection only')
@@ -431,7 +453,7 @@ def main(argv=None):
         from tkinter import filedialog,messagebox,simpledialog
         root=tk.Tk()
         root.withdraw()
-        mode=simpledialog.askinteger("GEAR-CAD 1.4.2 research preview",
+        mode=simpledialog.askinteger("GEAR-CAD 1.5.0-dev research preview",
             "1  离线自检（建议首次运行）\n2  已标定 工程\n3  照片 + 本地 plan.json 或 initial.json\n4  照片 + Kimi 直接 CadQuery 初建\n5  可选 CRAFT 初建\n输入模式编号",
             initialvalue=1,minvalue=1,maxvalue=5,parent=root)
         if mode is None:return
@@ -462,7 +484,7 @@ def main(argv=None):
     if a.select_views_only and any([a.direct,a.craft,a.cadquery,a.craft_plan,a.initial_step,a.live,a.structural_ai,a.structural_candidate,a.self_test]):cli.error('Selection-only is an offline view diagnostic; do not request CAD generation/refinement')
     if a.execution_repair_ai and not a.direct:cli.error('repair requires --direct')
     if a.old_mode or a.live:
-        print('Compatibility flags use 1.4.2. Extra AI requires --structural-ai.',file=sys.stderr)
+        print('Compatibility flags use 1.5.0-dev. Extra AI requires --structural-ai.',file=sys.stderr)
     if not 1<=a.refine_seconds<=3600:cli.error('--refine-seconds must be in [1,3600]')
     if (a.direct or a.cadquery or a.craft_plan or a.initial_step) and (a.craft or a.width is not None):cli.error('Direct native host cannot use CRAFT, legacy AI correction, or box-only width override')
     if sum(bool(x) for x in (a.direct,a.cadquery,a.craft_plan))>1:cli.error('Choose exactly one direct initialization source')
@@ -523,7 +545,9 @@ def dispatch(src,out,a):
                 check(len(views)==4,'BenchCAD requires four official views')
                 for v,front in zip(views,FRONTS):v.update(projection='orthographic',front=front,parallel_scale=.55)
             else:poses(views,a.weights,out,batch_size=a.vggt_batch_size)
-        _,selection=select_views(views,maximum=a.ai_max_views)
+        pool=generation_views(views)
+        chosen,selection=select_views(pool,maximum=a.ai_max_views)
+        selection['audit_visible_to_ai']=any(v.get('generation_shared',False) for v in chosen)
         save(out/'view_selection.json',selection)
         print('Selected fit groups:',selection['selected_groups'])
         return selection
@@ -548,7 +572,7 @@ def dispatch(src,out,a):
             if a.direct:
                 check(cfg.get('camera_calibration')=='trusted' and all(v.get('projection')=='orthographic' for v in views),
                       'Direct generation from registered scenes requires trusted orthographic cameras; use the photo folder for pinhole registration')
-                source=direct12.generate(views,out/'initial.py',execution_repair=a.execution_repair_ai,max_views=a.ai_max_views)
+                source=direct12.generate(generation_views(views),out/'initial.py',execution_repair=a.execution_repair_ai,max_views=a.ai_max_views)
             return direct12.run(source,views,out/'gear',trusted=cfg.get('camera_calibration')=='trusted',structural_candidate=a.structural_candidate,initial_step=a.initial_step,analysis_only=a.analysis_only,locked_fields=cfg.get('locked_fields'),editable_fields=cfg.get('editable_fields'),numeric=not a.no_numeric,pose=not a.no_pose,max_seconds=a.refine_seconds,structural_ai=a.structural_ai)
         photos=src/'photos' if a.benchcad and (src/'photos').is_dir() else src
         views=prepare(photos,out)
@@ -561,13 +585,13 @@ def dispatch(src,out,a):
         if not a.benchcad:
             cloud=poses(views,a.weights,out,batch_size=a.vggt_batch_size)
             # Fit-only point cloud summary, relative gauge. Registration uses
-            # full fit cloud, audit photo content is never sent to the generator.
+            # full fit cloud. Four-photo generation shares one image, logged below.
             lo,hi=np.quantile(cloud,[.02,.98],axis=0);scale=max(float((hi-lo).max()),1e-10)
             evidence={'center':((lo+hi)/2).tolist(),'size':scale,
                       'world_extent_ratios':((hi-lo)/scale).tolist(),
                       'principal_extent_ratios':(lambda x:(x/max(float(x.max()),1e-10)).tolist())(np.sqrt(np.maximum(np.linalg.eigvalsh(np.cov(cloud.T)),0))),
                       'confidence_note':'VGGT fit support fraction; heuristic not calibrated covariance'}
-        source=direct12.generate(fit,out/'initial.py',geometry_evidence=evidence,execution_repair=a.execution_repair_ai,max_views=a.ai_max_views) if a.direct else (a.cadquery or (src/'initial.py' if (src/'initial.py').exists() and not a.initial_step else None))
+        source=direct12.generate(generation_views(views),out/'initial.py',geometry_evidence=evidence,execution_repair=a.execution_repair_ai,max_views=a.ai_max_views) if a.direct else (a.cadquery or (src/'initial.py' if (src/'initial.py').exists() and not a.initial_step else None))
         if not a.benchcad:
             from analysis13 import admit
             prepared=admit(step=a.initial_step,source=Path(source).read_text(encoding='utf-8') if source else None)
