@@ -435,7 +435,7 @@ def main(argv=None):
     cli.add_argument('--execution-repair-ai',action='store_true')
     cli.add_argument('--direct',action='store_true',help='Explicitly authorize one direct CadQuery generation call')
     cli.add_argument('--cadquery',type=Path,help='Offline CadQuery source, use new native parameter host')
-    cli.add_argument('--echo-ai',dest='structural_ai',action='store_true',help='Explicitly authorize at most one additional AI request for a local edit or complete rebuild after numeric evidence routing')
+    cli.add_argument('--echo-ai',dest='structural_ai',action='store_true',help='Authorize one additional full CAD review shared by the early and late checkpoints')
     cli.add_argument('--structural-candidate',type=Path,help='ECHO response JSON, or local CSG candidate in source coordinates')
     cli.add_argument('--craft-plan',type=Path,help='Optional cached CRAFT IR, compile to generic CadQuery without paid API')
     cli.add_argument('--width',type=float,help='Measured base box X width in mm')
@@ -466,7 +466,7 @@ def main(argv=None):
             if mode>=4:
                 if not messagebox.askyesno('确认联网','拟合照片将交给配置的 AI 服务。模式4为直接CadQuery，模式5使用CRAFT初建。可能产生API费用。继续？',parent=root):return
                 sys.argv.append('--direct' if mode==4 else '--craft')
-                if messagebox.askyesno('可选AI结构纠错','允许在连续优化停滞后，额外付费请求一次局部修正或整体重建？将发送当前 CAD 源码、拟合照片及差异图。',default='no',parent=root):sys.argv.append('--echo-ai')
+                if messagebox.askyesno('可选AI结构纠错','允许在姿态试探或几何精化后，最多额外付费请求一次完整 CAD 重建？将发送拟合照片、局部对照、几何证据与当前 CAD 源码。',default='no',parent=root):sys.argv.append('--echo-ai')
             if mode>=4:
                 provider_name,model,_,keyvar=ai_profile()
                 if not os.getenv(keyvar):

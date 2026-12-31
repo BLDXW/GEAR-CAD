@@ -1,6 +1,8 @@
-"""Report-only ECHO screens. Never authorize edits or requests here."""
+"""Shared ECHO screening levels and diagnostic report. Flags alone never authorize edits."""
 
-VERSION = "1.1-dev"
+VERSION = "1.1"
+SEVERE = .25
+REVIEW = .07
 TITLE = f"GEAR-CAD ECHO v{VERSION}"
 
 
@@ -15,8 +17,8 @@ def review_preview(route, *, pose_checked, numeric_checked, ambiguous):
     return dict(
         report_only=True,
         pose_ambiguous=bool(ambiguous),
-        A_after_pose=screen(pose_loss, pose_checked, .25, pose_loss > .25),
-        B_after_geometry=screen(numeric_loss, numeric_checked, .07, numeric_loss >= .07),
+        A_after_pose=screen(pose_loss, pose_checked, SEVERE, pose_loss > SEVERE),
+        B_after_geometry=screen(numeric_loss, numeric_checked, REVIEW, numeric_loss >= REVIEW),
         geometry_state=route['continuous_convergence'],
         unresolved_fields=route['unidentifiable_local_parameters'],
     )

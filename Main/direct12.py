@@ -759,7 +759,7 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
     commit_authorized=audit_independent and len(groups)>=2
     q=model.q.copy();current_geometry=model.initial;tris=mesh(current_geometry) if initial_mesh is None else initial_mesh;baseline_mesh=tris
     tracker=FaceTracker(model.initial,preanalysis.get('geometry') if preanalysis else None)
-    R=np.eye(3);pose_ambiguous=False
+    R=np.eye(3);pose_anchor=R.copy();pose_ambiguous=False
     start=scores(fit,tris,R);events=[dict(stage='view_policy',fit_views=len(fit),audit_views=len(audit),independent_audit_views=len(independent_audit),all_fit_views_used=True)]
     if preanalysis is not None:events.append({'stage':'analysis','valid_views':preanalysis.get('valid_views'),'requested_views':preanalysis.get('requested_views'),'shared_observation_channels':True})
     if not commit_authorized:events.append({'stage':'audit_authority','reason':'No independent audit or insufficient fit directions; candidate analysis permitted, commit prohibited'})
@@ -771,7 +771,7 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
         fit_items=[v for v in items if v['split']=='fit']
         pose_deadline=min(search_deadline,time.monotonic()+max(8.,.43*max_seconds)) if adaptive else search_deadline
         q,R,pose_ambiguous,pose_events=solve_pose_hypotheses(model,fit,fit_items,groups,weights,tris,start,pose_deadline,iterations=iterations,max_seconds=max_seconds)
-        events.extend(pose_events)
+        events.extend(pose_events);pose_anchor=R.copy()
         if np.any(q!=model.q):
             current_geometry=model.build(q);tris=mesh(current_geometry)
             tracker.update(current_geometry)
@@ -825,6 +825,43 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
         frame=EvidenceFrame(shape,fit,weights,groups,rotation,triangles=tri,tracks=tracks);frame_key=key
         return frame
     def resid(t,r):return frame.vector(t,r)
+    from structural13 import diagnose,pose_summary,propose_edit,verified_repairs
+    from echo_preview import SEVERE
+    from observation13 import axis_count
+    can_review=bool(not return_proposal and echo_enabled and pose and iterations and model.source)
+    poses=pose_summary(events,weights) if can_review else []
+    pending=None
+    extra_calls=mock_calls=0
+    def request_once(node,source_frame,review,history):
+        nonlocal pending,extra_calls,mock_calls
+        if pending is not None or not review['eligible'] or timed_out():return
+        review.update(after_pose=post_pose,continuous_gain=post_pose-mean(source_frame.scores))
+        review['trajectory']=[dict(phase=x.get('phase'),rank=x.get('rank'),accepted=x.get('accepted'),
+            fields=x.get('fields',[]),observable=x.get('observable_fraction',[]),
+            unexplained=x.get('unexplained_fraction')) for x in history[-4:]]
+        info=dict(stage='echo',node=node,mode=review['mode'],fit_selected=False)
+        def bounded_proposer(req,images):
+            nonlocal extra_calls,mock_calls
+            remaining=search_deadline-time.monotonic()
+            if remaining<3:raise TimeoutError('insufficient proposal budget')
+            if extra_calls+mock_calls:raise ValueError('single proposal budget')
+            if structural_provider is not None:
+                mock_calls+=1;return structural_provider(req,images)
+            from correction10 import request_json
+            extra_calls+=1
+            return request_json(req,images,cap=4096,timeout=.65*remaining)
+        then=time.monotonic()
+        proposal=None
+        try:
+            proposal,detail=propose_edit(source_frame,model,q,R,review,
+                bounded_proposer if structural_ai else None,directory=evidence_dir,cached=structural_candidate)
+            info.update(detail)
+        except Exception as exc:
+            info.update(status='proposal_failed',error=type(exc).__name__+' '+str(exc)[:160])
+        info['request_seconds']=time.monotonic()-then
+        events.append(info)
+        pending=review,source_frame,proposal,info
+
     tried=set();salience={}
     if not len(q):events.append({'stage':'parameterization','reason':'no certified editable coordinates; pose and observation analysis remain active'})
     for i in range(iterations):
@@ -950,58 +987,83 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
         events.append({'stage':'numeric','phase':stage,'accepted':accepted,'derivative_attempted':derivative_processed,'solver_called':bool(len(s)),'camera_nuisance_modes':projector.rank,'fields':[model.fields[j][0] for j in active],'parameter_attribution':dict(zip([model.fields[j][0] for j in active],attrs)),'trust_radius_next':trust_radius,'trust_ratio':trust_ratio,'linearization_partial':derivative_processed<len(order),'requested_derivatives':len(order),**authority})
         # One optional nonlinear profile for unresolved small features.
         # Do not exhaust a grossly mismatched model with coordinate scans.
-        if (not accepted and not _branch_probe and not profile_visited and mean(b)<=.25
+        if (not accepted and not _branch_probe and not profile_visited and mean(b)<=SEVERE
                 and len(tried)==len(q) and not timed_out() and search_deadline-time.monotonic()>2):
             prof,info=profile_coordinate(model,q,R,frame,active,J,V,attrs,min(search_deadline,time.monotonic()+max(6,min(25,max_seconds*.15))),trusted=trusted,pose_ambiguous=pose_ambiguous,visited=profile_visited)
             events.append(dict(stage='profile',**info))
             if prof is not None:
                 q,tris,current_geometry=prof['q'],prof['tri'],prof['geometry'];tracker.update(current_geometry);stagnant=0
+        if i==1 and can_review and post_pose>SEVERE and not timed_out():
+            history=[x for x in events if x['stage']=='numeric']
+            probe_frame=frame_for(current_geometry,tris,R,tracker.snapshot())
+            early=diagnose(probe_frame,trusted=trusted,authorized=commit_authorized,ambiguous=pose_ambiguous,
+                passes=history,profiles=[],convergence='probe',covered=False,stalled=stagnant,
+                enabled=True,node='A',poses=poses)
+            events.append(dict(stage='review_A',eligible=early['eligible'],reason=early['reason'],
+                               fields_probed=len(tried),loss=early['fit_loss']))
+            request_once('A',probe_frame,early,history)
+            if pending is not None and pending[2] is not None:
+                convergence='early_proposal'
+                break
     events.append(dict(stage='probe_cost',count=len(costs),median_seconds=float(np.median(costs)) if costs else None,
                        block_limit=block_size if schedule else None))
     if timed_out():convergence='budget_exhausted'
     numeric=[e for e in events if e['stage']=='numeric']
     final=scores(fit,tris,R);selected=None;selected_reason=None
-    from structural13 import diagnose,propose_edit
-    from observation13 import axis_count
     current_shape=current_geometry
     if return_proposal:
         # A pose or rebuild probe is fit-only. Never recurse into routing or audit.
         return q,R,dict(numeric_solver_called=any(x.get('solver_called') for x in numeric),
                         convergence_status=convergence,events=events)
     last_frame=frame_for(current_shape,tris,R,tracker.snapshot())
-    route=diagnose(last_frame,trusted=trusted,authorized=commit_authorized,ambiguous=pose_ambiguous,
-                   passes=numeric,profiles=[e for e in events if e['stage']=='profile'],
-                   convergence=convergence,covered=len(tried)==len(q),stalled=stagnant,
-                   enabled=bool(echo_enabled and pose and iterations and model.source))
-    route.update(after_pose=post_pose,continuous_gain=post_pose-mean(final))
     search_finished=time.monotonic()
-    extra_calls=mock_calls=0
-    if route['eligible'] and not timed_out():
-        t0=time.monotonic()
-        info=dict(stage='echo',mode=route['mode'],fit_selected=False)
-        def bounded_proposer(req,images):
-            nonlocal extra_calls,mock_calls
-            remaining=search_deadline-time.monotonic()
-            if remaining<3:raise TimeoutError('insufficient proposal budget')
-            if extra_calls+mock_calls:raise ValueError('single proposal budget')
-            if structural_provider is not None:
-                mock_calls+=1;return structural_provider(req,images)
-            from correction10 import request_json
-            extra_calls+=1
-            return request_json(req,images,cap=4096,timeout=.65*remaining)
+    pattern={}
+    discrete=None
+    profiles=[e for e in events if e['stage']=='profile']
+    if (can_review and commit_authorized and trusted and ortho_mode and not pose_ambiguous
+            and pending is None and numeric and stagnant>=2 and len(tried)==len(q)
+            and convergence not in ('budget_exhausted','insufficient_probe_budget')
+            and search_deadline-search_finished>3):
+        from pattern11 import search
         try:
-            proposal,detail=propose_edit(last_frame,model,q,R,route,bounded_proposer if structural_ai else None,
-                                         directory=evidence_dir,cached=structural_candidate)
-            info.update(detail)
-            if timed_out():raise TimeoutError('proposal budget exhausted')
+            discrete,pattern=search(last_frame,current_shape,pose_anchor,
+                min(search_deadline,search_finished+.28*max_seconds))
+        except Exception as exc:
+            pattern=dict(status='unavailable',error=type(exc).__name__+' '+str(exc)[:160])
+        events.append(dict(stage='pattern',seconds=time.monotonic()-search_finished,**pattern))
+    late=diagnose(last_frame,trusted=trusted,authorized=commit_authorized,ambiguous=pose_ambiguous,
+        passes=numeric,profiles=profiles,convergence='budget_exhausted' if timed_out() else convergence,
+        covered=len(tried)==len(q),stalled=stagnant,enabled=can_review,node='B',poses=poses,pattern=pattern)
+    late.update(after_pose=post_pose,continuous_gain=post_pose-mean(final),pattern=pattern)
+    if discrete is not None:
+        late.update(eligible=False,mode='geometry',reason='stable_discrete_geometry')
+    elif pending is None:
+        request_once('B',last_frame,late,numeric)
+    route=late
+    incumbent=(tris,R,final)
+    # All challengers compete against both the input and the geometric incumbent.
+    # The final independent audit below is run only after this fit-only decision.
+    if discrete is not None or pending is not None:
+        if pending is not None:
+            route,source_frame,proposal,info=pending
+        else:
+            proposal=discrete[0]
+            info=dict(stage='discrete_candidate',fit_selected=False)
+            events.append(info)
+        t0=time.monotonic()
+        try:
             if proposal is not None:
-                pr=np.eye(3) if detail.get('coordinates')=='world' else R
-                pq=proposal.q.copy();pt=mesh(proposal.initial);ps=scores(fit,pt,pr)
+                if timed_out():raise TimeoutError('proposal budget exhausted')
+                pq=proposal.q.copy()
+                if discrete is not None:
+                    _,pt,ps,pr=discrete
+                else:
+                    pr=np.eye(3) if info.get('coordinates')=='world' else source_frame.R
+                    pt=mesh(proposal.initial);ps=scores(fit,pt,pr)
                 info.update(raw_fit=ps.tolist(),incumbent_fit=final.tolist())
-                # Local CSG has already passed the spatial support test. A
-                # rebuild can use two bounded steps in the same source frame.
                 remaining=search_deadline-time.monotonic()
-                if route['mode']=='rebuild' and remaining>4 and mean(ps)>.003:
+                rebuilt=info.get('status')=='candidate_rebuilt'
+                if rebuilt and remaining>4 and mean(ps)>.003:
                     trial,_,probe=refine(proposal,[v for v in items if v['split']=='fit'],
                         trusted=trusted,iterations=2,return_proposal=True,max_seconds=.75*remaining,
                         view_cache=dict(enumerate(fit)),initial_mesh=pt,_pose_seed=pr,_branch_probe=True)
@@ -1011,22 +1073,29 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
                 gains=final-ps
                 axes=axis_count(fit,np.flatnonzero(gains>.001))
                 info.update(proposed_fit=ps.tolist(),support_axes=axes)
-                # Replacing the whole program requires a material gain.
-                margin=max(.003,.15*mean(final)) if route['mode']=='rebuild' else .003
-                if route['mode']=='rebuild':
-                    from structural13 import verified_repairs
-                    info['verified_repair_axes']=verified_repairs(last_frame,pt,pr,detail['diagnosis'])
+                margin=max(.003,.15*mean(final)) if rebuilt else .003
+                if rebuilt:
+                    info['verified_repair_axes']=verified_repairs(source_frame,pt,pr,info['diagnosis'])
                     axes=min(axes,info['verified_repair_axes'])
-                if not timed_out() and axes>=2 and mean(gains)>margin and fg(final,ps,eps=.003):
+                conflicts=protected_feature_conflicts(last_frame,pt,pr)
+                info['incumbent_conflicts']=conflicts
+                if (not timed_out() and not conflicts and axes>=2 and mean(gains)>margin
+                        and fg(final,ps,eps=.003) and fg(start,ps)):
                     current_shape=proposal.build(pq)
                     selected,selected_reason,q,tris,final,R=proposal,'structural',pq,pt,ps,pr
                     info.update(fit_selected=True)
         except Exception as exc:
             info.update(status='proposal_failed',error=type(exc).__name__+' '+str(exc)[:160])
-        events.append(dict(info,seconds=time.monotonic()-t0))
+        info['seconds']=info.get('request_seconds',0.)+time.monotonic()-t0
     audit_start=time.monotonic()
     audit_error=None
-    try:audit0=scores(audit,baseline_mesh,np.eye(3));af=scores(audit,tris,R)
+    incumbent_audit=None
+    try:
+        audit0=scores(audit,baseline_mesh,np.eye(3))
+        af=scores(audit,tris,R)
+        if selected is not None and commit_authorized:
+            # Fixed comparison only. A veto never opens another search.
+            incumbent_audit=scores(audit,incumbent[0],incumbent[1])
     except Exception as exc:
         audit_error=type(exc).__name__+': '+str(exc)[:160];audit0=np.array([]);af=np.array([]);commit_authorized=False
         events.append({'stage':'final_audit','reason':audit_error})
@@ -1061,8 +1130,13 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
                         safeguards['metric_depth_contradiction']=True;safeguards['allowed']=False
         except Exception as exc:
             safeguards.update(allowed=False,error=type(exc).__name__+': '+str(exc)[:150])
+    if incumbent_audit is not None and commit_authorized:
+        preserved=gate(incumbent[2],final,incumbent_audit,af,weights=weights,groups=groups)
+        safeguards.update(incumbent_audit=incumbent_audit.tolist(),incumbent_preserved=bool(preserved))
+        if not preserved:safeguards['allowed']=False
     events.append(dict(stage='final_safeguards',**safeguards))
     accepted=bool(commit_authorized and safeguards['allowed'] and gate(start,final,audit0,af,weights=weights,groups=groups))
+    candidate_audit=af.copy()
     if not accepted:q=model.q.copy();R=np.eye(3);final=start;af=audit0;selected=None;selected_reason=None
     if accepted and selected_reason=='structural':
         try:tracker.update(selected.build(q))
@@ -1075,12 +1149,19 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
                 commit_authorized=commit_authorized,commit_safeguards=safeguards,face_tracking=tracking,observation_cache=[v.stats() for v in fit+audit],audit_error=audit_error,time_budget_seconds=float(max_seconds),time_budget_reached=timed_out() or convergence=="insufficient_probe_budget",convergence_status=convergence,adaptive_iterations=adaptive,profiled_fields=sorted(profile_visited),candidate_fit_scores=candidate_fit.tolist(),rotation=R.tolist(),log_parameters=q.tolist(),scale_source='relative only; no independently measured physical scale',
                 structural_route='evidence_supported_review_candidate' if route['eligible'] else 'uncertain_or_no_numeric_evidence' if np.mean(final)>.035 else 'not_requested',edition='ECHO',echo_mode=route['mode'],structural_route_reason=route['reason'],structural_evidence=route,pose_ambiguous=pose_ambiguous,additional_api_calls=extra_calls,mock_proposal_calls=mock_calls)
     from echo_preview import VERSION, review_preview
-    report['echo_version']=VERSION
-    report['review_preview']=review_preview(route,
+    report.update(echo_version=VERSION,candidate_audit_scores=candidate_audit.tolist(),review_node=route['node'] if pending else None,
+                  discrete_committed=bool(discrete is not None and accepted and selected is not None))
+    if discrete is not None:
+        report['structural_route']='geometric_pattern'
+    if report['discrete_committed']:
+        report.update(refinement_outcome='discrete_geometry_committed',structural_committed=False)
+    used_early=bool(pending and route['node']=='A')
+    early_seconds=pending[3]['request_seconds'] if used_early else 0.
+    report['review_preview']=review_preview(late,
         pose_checked=any(e['stage']=='orientation_search' for e in events),
-        numeric_checked=bool(numeric),ambiguous=pose_ambiguous)
+        numeric_checked=bool(numeric) and not used_early,ambiguous=pose_ambiguous)
     report['stage_seconds']=dict(pose_and_setup=pose_finished-deadline+max(1.,float(max_seconds)),
-        numeric_and_diagnosis=search_finished-pose_finished,echo=audit_start-search_finished,
+        numeric_and_diagnosis=search_finished-pose_finished-early_seconds,echo=audit_start-search_finished+early_seconds,
         final_check=time.monotonic()-audit_start)
     if selected is not None:report['selected_source']=selected.source
     return q,R,report

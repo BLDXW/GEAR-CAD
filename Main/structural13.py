@@ -94,39 +94,126 @@ def resolved_local(view,o):
             np.count_nonzero(inside&(view.depth_conf>.65)&(abs(o['depth_residual'])>.12))>=12)
 
 
+def aperture_evidence(frame):
+    """Enclosed background in a projection is evidence, not a through-hole label."""
+    from observation13 import axis_count
+    def count(mask):
+        # Remove subpixel slivers and count only components away from the border.
+        clear=cv2.erode((~mask).astype(np.uint8),np.ones((3,3),np.uint8))
+        _,_,stats,_=cv2.connectedComponentsWithStats(clear,connectivity=8)
+        h,w=mask.shape
+        return sum(1 for x,y,a,b,n in stats[1:] if x*y>0 and x+a<w and y+b<h and n>=6)
+    rows=[]
+    for i,o in enumerate(frame.observations):
+        measured,rendered=count(o['observed']),count(o['mask'])
+        if measured!=rendered:
+            rows.append(dict(view=i,observed=measured,rendered=rendered))
+    for row in rows:
+        ids=[v['view'] for v in rows if (v['observed'],v['rendered'])==(row['observed'],row['rendered'])]
+        if axis_count(frame.views,ids)>=2:
+            return dict(views=rows,support=ids)
+    return None
+
+
+def pose_summary(events,weights):
+    """Only fitting views and completed pose probes enter the early screen."""
+    sweep=next((e for e in events if e['stage']=='orientation_search'),None)
+    if not sweep or sweep['evaluated']!=sweep['planned']:
+        return []
+    profiles={p['index']:p for p in sweep['profiles']}
+    rows=[]
+    for x in sweep['beam']:
+        p=profiles.get(x['index'],{})
+        before=float(weights@x['coarse_scores'])
+        after=float(weights@x['profiled_scores'])
+        rows.append(dict(index=x['index'],loss=after,gain=before-after,
+                         complete=bool(p.get('solver') and p.get('stop')=='iteration_limit')))
+    return rows
+
+
+def early_ready(rows):
+    from echo_preview import SEVERE
+    return bool(rows and all(x['complete'] and x['loss']>SEVERE
+                             and x['gain']<.05*(x['loss']+x['gain']) for x in rows))
+
+
 def diagnose(frame, *, trusted, authorized, ambiguous, passes, profiles, convergence,
-             covered, stalled, enabled):
-    """A bad initial projection alone cannot justify a second read."""
+             covered, stalled, enabled, node='B', poses=(), pattern=None):
+    """Only scope of evidence differs. Either node can request a full program."""
+    from echo_preview import SEVERE, REVIEW
     from observation13 import axis_count
     route=frame.route(trusted=trusted,commit_authorized=authorized,numeric_info=passes,
                       pose_ambiguous=ambiguous,convergence=convergence,profile_info=profiles)
-    # Average within direction groups. Opposing silhouettes count only once.
-    severe=[g[0] for g in frame.groups if np.average(frame.scores[g],weights=frame.weights[g])>.25]
+    severe=[g[0] for g in frame.groups if np.average(frame.scores[g],weights=frame.weights[g])>SEVERE]
     axes=axis_count(frame.views,severe)
     recent=passes[-2:]
-    route.update(mode='skip',severe_axes=axes,fit_loss=float(frame.weights@frame.scores),
-                 recent_unexplained=[x.get('unexplained_fraction') for x in recent])
     local=route['eligible']
-    route['eligible']=False
+    route.update(mode='skip',eligible=False,node=node,severe_axes=axes,fit_loss=float(frame.weights@frame.scores),
+                 poses=poses,recent_unexplained=[x.get('unexplained_fraction') for x in recent])
     if not enabled:route['reason']='disabled_or_locked'
     elif not authorized:route['reason']='no_independent_audit'
     elif ambiguous or not route['camera_supported']:route['reason']='pose_or_camera_uncertainty'
     elif convergence in ('budget_exhausted','insufficient_probe_budget'):route['reason']='continuous_budget_exhausted'
-    elif not covered or stalled<2 or len(recent)<2 or any(
+    elif (node=='B' and not covered) or stalled<2 or len(recent)<2 or any(
             x.get('accepted') or x.get('unexplained_fraction',0)<.35 for x in recent):
         route['reason']='continuous_exhaustion_unconfirmed'
     elif not any(x.get('rank',0)>0 for x in recent):route['reason']='unobservable'
-    elif (axes>=2 and len(severe)*2>len(frame.groups) and route['fit_loss']>.25
-          and min(route['recent_unexplained'])>.90):
-        route.update(mode='rebuild',eligible=True,reason='persistent_multi_axis_mismatch')
-    elif local and axis_count(frame.views,[i for i,v in enumerate(frame.views)
-            if resolved_local(v,frame.observations[i])])<2:
-        route['reason']='insufficient_resolved_local_axes'
-    elif local and not any(t['status'] in ('ambiguous_minimum','insufficient_samples')
-                           for e in profiles for t in e.get('trials',[])):
-        route.update(mode='local',eligible=True)
-    elif local:route['reason']='local_profile_uncertain'
+    else:
+        gross=(axes>=2 and len(severe)*2>len(frame.groups) and route['fit_loss']>SEVERE
+               and min(route['recent_unexplained'])>.90)
+        if node=='A':
+            # Large area contradictions must persist across all competing poses.
+            occupied=[i for i in severe if np.count_nonzero(
+                frame.observations[i]['mask']^frame.observations[i]['observed']) >
+                .15*np.count_nonzero(frame.observations[i]['observed'])]
+            if (gross and early_ready(poses) and axis_count(frame.views,occupied)>=2
+                and recent[0].get('rank',0)>0 and not any(x.get('linearization_partial') for x in recent)):
+                route.update(mode='rebuild',eligible=True,reason='early_multi_axis_mismatch')
+            else:route['reason']='continue_geometric_search'
+            return route
+        pattern=pattern or {}
+        openings=aperture_evidence(frame)
+        if openings:route['apertures']=openings
+        if gross:
+            route.update(mode='rebuild',eligible=True,reason='persistent_multi_axis_mismatch')
+        elif pattern.get('status')=='contradiction' and pattern.get('decision') in (
+                'uncertified_parameterization','infeasible_envelope','unsupported_edit'):
+            route.update(mode='rebuild',eligible=True,reason='unrepresented_repetition')
+        elif openings and min(route['recent_unexplained'])>.70:
+            route.update(mode='rebuild',eligible=True,reason='multi_axis_aperture_conflict',
+                         resolved_views=openings['support'])
+        elif local or route['fit_loss']>=REVIEW:
+            # A weak dimension only blocks evidence on the surfaces it explains.
+            # A detached mismatch on other surfaces can still justify a review.
+            ids=[i for i,v in enumerate(frame.views) if resolved_local(v,frame.observations[i])]
+            route['resolved_views']=ids
+            if axis_count(frame.views,ids)<2:
+                route['reason']='insufficient_resolved_local_axes'
+            elif local and not any(t['status'] in ('ambiguous_minimum','insufficient_samples')
+                                    for e in profiles for t in e.get('trials',[])):
+                route.update(mode='rebuild',eligible=True,reason='localized_multi_axis_mismatch')
+            elif route['fit_loss']>=REVIEW and independent_residual(frame,passes,ids,route):
+                route.update(mode='rebuild',eligible=True,reason='residual_outside_uncertain_fields')
+            elif local:route['reason']='local_profile_uncertain'
     return route
+
+
+def independent_residual(frame,passes,indices,route):
+    """Exclude visibly affected faces of weak fields before attributing residuals."""
+    from observation13 import axis_count
+    blocked=set(route['unidentifiable_local_parameters']+route['profile_unresolved_parameters'])
+    affected={f['face'] for e in passes for name,attr in e.get('parameter_attribution',{}).items()
+              if name in blocked for f in attr.get('faces',[]) if f.get('influence',0)>.05}
+    if blocked and not affected:return False
+    supported=[]
+    for i in indices:
+        o=frame.observations[i]
+        excluded=cv2.dilate(np.isin(o['lab'],list(affected)).astype('uint8'),np.ones((5,5),np.uint8))>0
+        mismatch=mismatch_masks(o,o)
+        pixels=(mismatch['missing']|mismatch['excess']|mismatch['unmatched_edge'])&~excluded
+        if regions(cv2.erode(pixels.astype('uint8'),np.ones((3,3),np.uint8)),limit=1):
+            supported.append(i)
+    return axis_count(frame.views,supported)>=2
 
 
 def regions(mask,*,enclosed=False,limit=3):
@@ -224,7 +311,9 @@ def verified_repairs(frame,tri,rotation,diagnosis):
         after=mismatch_masks(o,frame.views[i].evaluate(tri,rotation))[name]
         x,y,w,h,_=regions(before,limit=2)[int(k)]
         a,b,c,d=np.rint(np.array([x,y,x+w,y+h])*np.tile(before.shape[::-1],2)).astype(int)
-        if after[b:d,a:c].sum()<before[b:d,a:c].sum():verified.add(i)
+        old_pixels=int(before[b:d,a:c].sum())
+        removed=old_pixels-int(after[b:d,a:c].sum())
+        if removed>=max(2,.1*old_pixels):verified.add(i)
     return axis_count(frame.views,sorted(verified))
 
 
@@ -235,6 +324,7 @@ def evidence_packet(frame,model,q,R,route):
     shape=model.build(q);code=model.code(q);bb=shape.BoundingBox()
     if len(code)>24000:raise ValueError('cannot send incomplete source')
     rebuild=route.get('mode')=='rebuild'
+    node=route.get('node','B')
     legal=[int(x['face']) for x in route['localized_faces'][:6]]
     from analysis13 import intrinsic
     geometry=intrinsic(shape)
@@ -245,7 +335,8 @@ def evidence_packet(frame,model,q,R,route):
         if edges:face['neighbors']=[i for i,e in enumerate(edges) if i!=j and e & edges[j]][:12]
     observations=dict(views=[],region_format='2D normalized left, top, width, height, area fraction. Enclosed background is not proof of a drilled hole.',
                       hull=silhouette_sections(frame.views) if rebuild else None)
-    req=dict(mode=route.get('mode','local'),observations=observations,
+    req=dict(mode=route.get('mode','local'),node=node,observations=observations,
+             pose_hypotheses=route.get('poses',[]),
              geometry_fit={k:route.get(k) for k in ('after_pose','fit_loss','continuous_gain','recent_unexplained','severe_axes')},
              changes_from_initial={field[0]:round(float(x),5) for field,x in zip(model.fields,q) if x!=0},
              task=('Re-read all photos. Correct gross structure or topology using a complete replacement CadQuery program. Use import cadquery as cq, named dimensions, one solid named result. No IO or other imports. Use the stated coordinate system and preserve approximate scale.'
@@ -263,6 +354,16 @@ def evidence_packet(frame,model,q,R,route):
         req['coordinates']='Prefer observed world axes for a new program. Source axes inherit the prior rotation.' if world else 'Keep source axes, origin and units.'
         req['schema']['diagnosis']=dict(photo_structure='observed components and connections',prior_error='contradicted prior assumption',
             correction='specific replacement construction',uncertainty='what remains unseen',evidence_ids='list of discrepancy IDs on two or more different axes')
+    if rebuild and node=='B':
+        req['task']=('Reconstruct the complete solid from the photos. Use local conflicts to reconsider the entire '
+            'construction, count, spacing, connections, constraints and dependencies. Do not limit edits to the '
+            'highlighted sites. Preserve supported features and dimensions. Unobservable fields are unknown. '
+            'Return a complete CadQuery program with import cadquery as cq, named parameters, one valid solid called result, '
+            'no IO or other imports. Explain the impact on the whole shape in diagnosis.correction.')
+        req['review_evidence']=dict(weak_fields=route.get('unidentifiable_local_parameters',[]),
+            unresolved=route.get('profile_unresolved_parameters',[]),pattern=route.get('pattern'),apertures=route.get('apertures'),
+            trajectory=route.get('trajectory',[]),trigger=route['reason'])
+        req['instructions']+=' Below each diagnostic panel are matching crops of a photo region and its rendered CAD.'
     images=[]
     ranked=[]
     for i,(v,o) in enumerate(zip(frame.views,frame.observations)):
@@ -271,7 +372,9 @@ def evidence_packet(frame,model,q,R,route):
         if v.depth_conf is not None:residual|=(v.depth_conf>.65)&(abs(o['depth_residual'])>.12)
         zone=cv2.dilate(local.astype(np.uint8),np.ones((7,7),np.uint8))>0
         rank=float((zone&residual).sum()/max(1,zone.sum()))+.1*float(zone.mean())
-        ranked.append((float(frame.scores[i]) if rebuild else rank,i,o['group']))
+        if node=='B':
+            rank+=float(frame.scores[i])+.2*float(i in route.get('resolved_views',[]))
+        ranked.append((float(frame.scores[i]) if node=='A' else rank,i,o['group']))
     from observation13 import axis_count
     ranked.sort(key=lambda a:(-a[0],a[1]))
     chosen=[]
@@ -305,7 +408,17 @@ def evidence_packet(frame,model,q,R,route):
                 discrepancies.append(dict(id=f'v{i}-{name}-{j}',region=box))
         state=v.evaluate(frame.tris,R)
         render=cv2.cvtColor(state['render'],cv2.COLOR_GRAY2BGR)
-        for panel in (image,np.hstack((render,canvas))):
+        panel=np.hstack((render,canvas))
+        if rebuild and node=='B':
+            x,y,w,h,_=max((item['region'] for item in discrepancies),key=lambda r:r[-1],default=[0,0,1,1,0])
+            bounds=np.clip([x-.08,y-.08,x+w+.08,y+h+.08],0.,1.)
+            def zoom(src):
+                a,b,c,d=np.rint(bounds*np.tile(src.shape[1::-1],2)).astype(int)
+                return cv2.resize(src[b:d,a:c],render.shape[1::-1])
+            detail=np.hstack((zoom(image),zoom(render)))
+            panel=np.vstack((panel,detail))
+            observations['views'][-1]['crop_xyxy']=bounds.tolist()
+        for panel in (image,panel):
             images.append(cv2.imencode('.png',panel)[1].tobytes())
         req['views'].append(dict(index=i,discrepancies=discrepancies,loss=float(frame.scores[i]),silhouette=state['silhouette_loss'],interior=state['interior_loss'],projection=v.v.get('projection','pinhole'),front=v.v.get('front'),
                                  R=np.asarray(v.v.get('R',[])).tolist(),t=np.asarray(v.v.get('t',[])).tolist(),
@@ -327,20 +440,21 @@ def propose_edit(frame,model,q,R,route,provider,*,directory=None,cached=None):
     else:
         if req['mode']=='rebuild':
             from observation13 import axis_count
-            if axis_count(frame.views,[v['index'] for v in req['views'] if v['discrepancies']])<2:
+            if len(req['views'])<3 or axis_count(frame.views,[v['index'] for v in req['views'] if v['discrepancies']])<2:
                 return None,dict(status='insufficient_citable_regions')
         proposal=provider(req,images)
     if not isinstance(proposal,dict):raise ValueError('invalid proposal')
     op=proposal.get('op')
     if op=='none':return None,dict(status='no_proposal')
-    rebuild=req['mode']=='rebuild'
+    legacy_patch=req['node']=='B' and bool(req['localized_evidence']) and (raw_cache or op in OPS)
+    rebuild=req['mode']=='rebuild' and not legacy_patch
     face=None
     diagnosis=check_diagnosis(proposal,req,frame) if rebuild else None
     if raw_cache or (op=='rebuild' and rebuild):
         code=proposal.get('source')
     else:
         face=proposal.get('face_id')
-        if rebuild or op not in OPS or type(face) is not int or face not in req['schema']['face_id']:
+        if rebuild or op not in OPS or type(face) is not int or face not in [x['face'] for x in req['localized_evidence']]:
             raise ValueError('operation outside evidence region')
         code=patch_source(req['source'],model.build(q),proposal)
     if not isinstance(code,str) or not 0<len(code)<=24000:raise ValueError('invalid CAD source')
