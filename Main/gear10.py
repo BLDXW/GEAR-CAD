@@ -2,12 +2,12 @@
 if __name__ == "__main__":
     import os, sys
     from pathlib import Path
-    release = os.environ.get("GEAR_VERSION", "1.5.0")
-    if release in ("1.4.2", "1.3.2"):
-        script = Path(__file__).resolve().parents[1] / ("baseline142" if release == "1.4.2" else "baseline132") / Path(__file__).name
+    release = os.environ.get("GEAR_VERSION", "1.6.0")
+    if release in ("1.4.2", "1.5.0"):
+        script = Path(__file__).resolve().parents[1] / ("baseline142" if release == "1.4.2" else "baseline150") / Path(__file__).name
         os.execv(sys.executable, [sys.executable, "-X", "utf8", str(script), *sys.argv[1:]])
-    if release != "1.5.0":
-        raise SystemExit("GEAR_VERSION must be 1.5.0, 1.4.2 or 1.3.2")
+    if release != "1.6.0":
+        raise SystemExit("GEAR_VERSION must be 1.6.0, 1.5.0 or 1.4.2")
 
 from pathlib import Path
 import argparse, json, os, subprocess, sys
@@ -244,15 +244,10 @@ def read_registered(scene):
     return cfg
 
 def refinement_mode(cfg,args):
-    """Old serialized mode labels are data provenance, not authorization.
-    Historical engines remain explicit command-line comparisons only.
-    """
+    """Migrate stored mode tags, always use the native host."""
     previous=cfg.get('refinement_mode','native13')
     check(previous in ('native13','adaptive11','legacy09'),'Unknown refinement_mode: '+str(previous))
     mode='native13'
-    if getattr(args,'adaptive11',False):mode='adaptive11'
-    if getattr(args,'legacy_refine',False):mode='legacy09'
-    if getattr(args,'analysis_only',False):mode='native13'
     if previous!=mode:cfg['source_refinement_mode']=previous
     cfg['refinement_mode']=mode
     return mode
@@ -422,7 +417,7 @@ def main(argv=None):
     cli=argparse.ArgumentParser(epilog='Use gear10.py batch --help for offline generation plans and resume.')
     cli.add_argument('source',type=Path,nargs='?')
     cli.add_argument('--self-test',action='store_true')
-    cli.add_argument('--version',action='version',version='GEAR-CAD 1.5.0')
+    cli.add_argument('--version',action='version',version='GEAR-CAD 1.6.0')
     cli.add_argument('--benchcad',action='store_true',help='Known orthographic BenchCAD cameras, offline by default')
     cli.add_argument('--initial',type=Path,help='Existing initial.json for --benchcad')
     cli.add_argument('--benchcad-source',type=Path,help='Optional official scorer repository, evaluation after model selection only')
@@ -453,7 +448,7 @@ def main(argv=None):
         from tkinter import filedialog,messagebox,simpledialog
         root=tk.Tk()
         root.withdraw()
-        mode=simpledialog.askinteger("GEAR-CAD 1.5.0 research preview",
+        mode=simpledialog.askinteger("GEAR-CAD 1.6.0 research preview",
             "1  离线自检（建议首次运行）\n2  已标定 工程\n3  照片 + 本地 plan.json 或 initial.json\n4  照片 + Kimi 直接 CadQuery 初建\n5  可选 CRAFT 初建\n输入模式编号",
             initialvalue=1,minvalue=1,maxvalue=5,parent=root)
         if mode is None:return
@@ -484,7 +479,7 @@ def main(argv=None):
     if a.select_views_only and any([a.direct,a.craft,a.cadquery,a.craft_plan,a.initial_step,a.live,a.structural_ai,a.structural_candidate,a.self_test]):cli.error('Selection-only is an offline view diagnostic; do not request CAD generation/refinement')
     if a.execution_repair_ai and not a.direct:cli.error('repair requires --direct')
     if a.old_mode or a.live:
-        print('Compatibility flags use 1.5.0. Extra AI requires --structural-ai.',file=sys.stderr)
+        print('Compatibility flags use 1.6.0. Extra AI requires --structural-ai.',file=sys.stderr)
     if not 1<=a.refine_seconds<=3600:cli.error('--refine-seconds must be in [1,3600]')
     if (a.direct or a.cadquery or a.craft_plan or a.initial_step) and (a.craft or a.width is not None):cli.error('Direct native host cannot use CRAFT, legacy AI correction, or box-only width override')
     if sum(bool(x) for x in (a.direct,a.cadquery,a.craft_plan))>1:cli.error('Choose exactly one direct initialization source')

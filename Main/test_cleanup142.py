@@ -35,12 +35,12 @@ class Cleanup(unittest.TestCase):
             ix=F.face_ids==row['face']
             self.assertAlmostEqual(row['influence'],float(d[ix]@d[ix]/ref),places=12)
             self.assertAlmostEqual(row['misfit_alignment'],float((F.residual[ix]*d[ix]).sum()),places=10)
-    def test_source_mode_uses_native_unless_requested(self):
+    def test_source_mode_always_uses_native(self):
         cfg={'refinement_mode':'legacy09'}
         self.assertEqual(gear10.refinement_mode(cfg,SimpleNamespace()),'native13')
         self.assertEqual(cfg['source_refinement_mode'],'legacy09')
-        self.assertEqual(gear10.refinement_mode({'refinement_mode':'native13'},SimpleNamespace(legacy_refine=True)),'legacy09')
-        self.assertEqual(gear10.refinement_mode({'refinement_mode':'legacy09'},SimpleNamespace(adaptive11=True)),'adaptive11')
+        self.assertEqual(gear10.refinement_mode({'refinement_mode':'native13'},SimpleNamespace(legacy_refine=True)),'native13')
+        self.assertEqual(gear10.refinement_mode({'refinement_mode':'legacy09'},SimpleNamespace(adaptive11=True)),'native13')
         self.assertEqual(gear10.refinement_mode({'refinement_mode':'legacy09'},SimpleNamespace(analysis_only=True,legacy_refine=True)),'native13')
     def test_scene_loader(self):
         f=self.p/'scene.json';f.write_text(json.dumps(dict(views=[dict(image='one.png',mask='mask.png',depth_npz='d.npz')])))

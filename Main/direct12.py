@@ -311,15 +311,38 @@ def render_evidence(tris,view,triangle_faces=None,return_depth=False):
     buf=np.full((h,w),-np.inf);im=np.zeros((h,w),np.uint8);normal=np.zeros((h,w,3),np.float32)
     ids=np.full((h,w),-1,int) if triangle_faces is not None else None
     norm=np.cross(a[:,1]-a[:,0],a[:,2]-a[:,0]);norm/=np.maximum(np.linalg.norm(norm,axis=1)[:,None],1e-12);shade=abs(norm@light)
-    for triangle_index,(xy,zz,sh,n) in enumerate(zip(uv,z,shade,norm)):
-        x0,y0=np.maximum(np.floor(xy.min(0)),0).astype(int);x1,y1=np.minimum(np.ceil(xy.max(0))+1,[w,h]).astype(int)
-        if x0>=x1 or y0>=y1:continue
-        (a0,a1),(b0,b1),(c0,c1)=xy;den=(b1-c1)*(a0-c0)+(c0-b0)*(a1-c1)
-        if abs(den)<1e-12:continue
-        yy,xx=np.ogrid[y0:y1,x0:x1];i=((b1-c1)*(xx-c0)+(c0-b0)*(yy-c1))/den;j=((c1-a1)*(xx-c0)+(a0-c0)*(yy-c1))/den;k=1-i-j
-        zz0=i*zz[0]+j*zz[1]+k*zz[2];window=buf[y0:y1,x0:x1];hit=(i>=-1e-8)&(j>=-1e-8)&(k>=-1e-8)&(zz0>window)
-        window[hit]=zz0[hit];im[y0:y1,x0:x1][hit]=int(65+190*sh);normal[y0:y1,x0:x1][hit]=n
-        if ids is not None:ids[y0:y1,x0:x1][hit]=triangle_faces[triangle_index]
+    # Batch bounding boxes; nearest hit then lowest triangle index, including
+    # exact depth ties. Chunking bounds temporary memory on dense B-Reps.
+    lo=np.maximum(np.floor(uv.min(1)).astype(int),0)
+    hi=np.minimum(np.ceil(uv.max(1)).astype(int)+1,[w,h])
+    width,height=np.maximum(hi-lo,0).T
+    (ax,ay),(bx,by),(cx,cy)=uv.transpose(1,2,0)
+    den=(by-cy)*(ax-cx)+(cx-bx)*(ay-cy)
+    count=np.where(abs(den)>=1e-12,width*height,0)
+    ends=np.cumsum(count)
+    flat=buf.ravel()
+    for first in range(0,int(count.sum()),131072):
+        pos=np.arange(first,min(first+131072,ends[-1]))
+        t=np.searchsorted(ends,pos,side='right')
+        off=pos-ends[t]+count[t]
+        x=lo[t,0]+off%width[t]
+        y=lo[t,1]+off//width[t]
+        dx=x-cx[t];dy=y-cy[t]
+        i=((by[t]-cy[t])*dx+(cx[t]-bx[t])*dy)/den[t]
+        j=((cy[t]-ay[t])*dx+(ax[t]-cx[t])*dy)/den[t]
+        k=1-i-j
+        depth=i*z[t,0]+j*z[t,1]+k*z[t,2]
+        pix=y*w+x
+        hit=(i>=-1e-8)&(j>=-1e-8)&(k>=-1e-8)&(depth>flat[pix])
+        if not hit.any():continue
+        t,pix,depth=t[hit],pix[hit],depth[hit]
+        np.maximum.at(flat,pix,depth)
+        nearest=depth==flat[pix]
+        pixels,first_hit=np.unique(pix[nearest],return_index=True)
+        winners=t[nearest][first_hit]
+        im.ravel()[pixels]=65+190*shade[winners]
+        normal.reshape(-1,3)[pixels]=norm[winners]
+        if ids is not None:ids.ravel()[pixels]=np.asarray(triangle_faces)[winners]
     fg=im>0;crease=np.zeros((h,w),bool)
     depth=np.where(fg,buf,0) if orthographic else np.divide(1.,buf,out=np.zeros_like(buf),where=fg)
     for sa,sb in [(np.s_[1:,:],np.s_[:-1,:]),(np.s_[:,1:],np.s_[:,:-1])]:
@@ -479,90 +502,104 @@ def pose_geometry_difference(shape,A,B):
     except Exception:return None
 
 def solve_pose_hypotheses(model,fit,fit_items,groups,weights,tri,start,deadline,*,iterations,max_seconds):
+    """Profile complementary and anchor hypotheses before applying any veto."""
     from observation13 import scores,transition_evidence,pose_change_authorized
+    begin=time.monotonic()
+    identity=np.eye(3)
     mean=lambda a:float(np.average(a,weights=weights))
-    ident=np.eye(3);rows=[];events=[]
-    for i,R in enumerate(rotations()):
+    anchors=[g[0] for g in groups[:3]]
+    def anchor_loss(x):
+        return float(np.average(x['coarse'][anchors],weights=[
+            sum(weights[j] for j in g) for g in groups[:3]]))
+    rows=[]
+    rotations_all=list(rotations())
+    def row(i,R,sc):
+        return dict(index=i,R=R,coarse=sc,scores=sc,q=model.q.copy(),tri=tri)
+    original=next(row(i,R,start) for i,R in enumerate(rotations_all) if np.allclose(R,identity))
+    rows.append(original)
+    # Decisions at sweep boundaries, never discard the running best at timeout.
+    for i,R in enumerate(rotations_all):
+        if i==original['index']:continue
         if time.monotonic()>=deadline:break
-        b=scores(fit,tri,R);rows.append(dict(index=i,R=R,coarse=b,q=model.q.copy(),scores=b.copy()))
-    if not rows:return model.q.copy(),ident,True,[{'stage':'orientation_search','evaluated':0,'planned':24}]
-    if not any(np.allclose(x['R'],ident) for x in rows):
-        rows.append(dict(index=-1,R=ident,coarse=start,q=model.q.copy(),scores=start.copy()))
-    ranked=sorted(rows,key=lambda x:(mean(x['coarse']),x['index']))
-    identity=next(x for x in rows if np.allclose(x['R'],ident))
-    search_complete=len([x for x in rows if x['index']>=0])==24
-    # Keep original and a small beam of distinct promising discrete
-    # hypotheses. Do not spend the entire solver budget on the orientation.
-    retained=[identity]
-    top=[];pairs={}
-    def diff(a,b):
-        key=tuple(sorted((a['index'],b['index'])))
-        if key not in pairs:pairs[key]=pose_geometry_difference(model.initial,a['R'],b['R'])
-        return pairs[key]
-    near_margin=max(.004,.04*max(mean(ranked[0]['coarse']),.02))
-    for x in ranked[:8]:
-        if time.monotonic()>=deadline:break
-        if mean(x['coarse'])>mean(ranked[0]['coarse'])+max(.025,3*near_margin):break
-        # If geometry is truly symmetric relative to a retained hypothesis,
-        # the orientation adds no distinct model; prefer the original pose.
-        same=any((d:=diff(x,y)) is not None and d<.001 for y in retained)
-        if not same:
-            retained.append(x);top.append(x)
+        rows.append(row(i,R,scores(fit,tri,R)))
+    ranked=sorted(rows,key=lambda x:mean(x['coarse']))
+    prefix=sorted(rows,key=anchor_loss)
+    retained=[original]
+    for x in [prefix[0],ranked[0],*ranked]:
+        # Similar projection signatures reduce redundant probes. This is not
+        # a certificate of rotational symmetry or permission to rotate.
+        if any(np.max(abs(y['coarse']-x['coarse']))<.002 for y in retained):continue
+        if mean(x['coarse'])>mean(ranked[0]['coarse'])+.06 and x is not prefix[0]:continue
+        retained.append(x)
         if len(retained)>=3:break
-    # Equal short optimization probes use the same numeric engine on fitting
-    # views only. Audit is NOT evaluated here. Branch scores are used only if
-    # comparable probes finished; otherwise use coarse scores for all.
-    probe_budget=min(.20*max_seconds,max(0.,deadline-time.monotonic()-max(5.,.40*max_seconds)))
-    each=min(18.,probe_budget/max(len(retained),1))
-    probe_ok=bool(iterations>0 and len(model.q) and len(retained)>1 and each>=4.)
-    branch_results=[]
-    if probe_ok:
-        for x in retained:
-            if time.monotonic()+each>deadline:probe_ok=False;break
+    sweep=time.monotonic()-begin
+    # Optimize each basin on the complete fit set. CAD probes at the same
+    # q are shared across rotations, independently of camera count.
+    cache=collections.OrderedDict()
+    profiles=[]
+    if iterations and len(model.q) and len(retained)>1:
+        queue=retained[1:]+retained[:1]
+        for k,x in enumerate(queue):
+            seconds=(deadline-time.monotonic())/(len(queue)-k)
+            if seconds<1.:break
+            t0=time.monotonic()
             try:
-                q,R,r=refine(model,fit_items,trusted=True,iterations=1,allow_reparam=False,
-                    return_proposal=True,max_seconds=each,view_cache={i:v for i,v in enumerate(fit)},initial_mesh=tri,
-                    _pose_seed=x['R'],_branch_probe=True)
-                t=mesh(model.build(q));sc=scores(fit,t,x['R'])
-                branch_results.append((x,q,sc,t,r))
-                if r.get('time_budget_reached') or not r.get('numeric_solver_called'):probe_ok=False
-            except Exception:probe_ok=False
-    if probe_ok and len(branch_results)==len(retained):
-        for x,q,sc,t,r in branch_results:
-            if mean(sc)<mean(x['coarse']):x.update(q=q,scores=sc)
-    ordered=sorted(retained,key=lambda x:(mean(x['scores']),0 if x is identity else 1,x['index']))
-    chosen=identity;ambiguous=not search_complete;decision=[]
+                q,_,r=refine(model,fit_items,trusted=True,iterations=min(2,iterations),
+                    allow_reparam=False,return_proposal=True,max_seconds=seconds,
+                    view_cache=dict(enumerate(fit)),initial_mesh=tri,_pose_seed=x['R'],
+                    _branch_probe=True,_samples=cache)
+                if np.any(q!=model.q):
+                    t=mesh(model.build(q))
+                    sc=scores(fit,t,x['R'])
+                    if mean(sc)<mean(x['scores']):x.update(q=q,tri=t,scores=sc)
+                profiles.append(dict(index=x['index'],seconds=time.monotonic()-t0,
+                    solver=r['numeric_solver_called'],stop=r['convergence_status']))
+            except (ValueError,Unsupported,RuntimeError) as e:
+                profiles.append(dict(index=x['index'],error=str(e)[:150]))
+    ordered=sorted(retained,key=lambda x:mean(x['scores']))
+    chosen=original
+    decisions=[]
+    ambiguous=len(rows)!=24
     for x in ordered:
-        if time.monotonic()>=deadline:ambiguous=True;break
-        if x is identity:break
-        if not fit_gate(start,x['scores'],weights=weights):continue
+        if x is original:break
+        # Full comparison after profiling. Competing pose is tested at the
+        # very same dimensions as the proposal, never on the validation set.
+        diff=original['scores']-x['scores']
+        evidence=transition_evidence(fit,groups,x['tri'],identity,x['tri'],x['R'],trusted=True)
         angle=float(np.degrees(np.linalg.norm(Rotation.from_matrix(x['R']).as_rotvec())))
-        # Pose contrast at the SAME profiled geometry, not dimensions vs
-        # orientation confounded in one number.
-        t=mesh(model.build(x['q'])) if np.any(x['q']!=model.q) else tri
-        ev=transition_evidence(fit,groups,t,ident,t,x['R'],trusted=True)
-        competing=[]
-        for y in retained:
-            if y is x or mean(y['scores'])-mean(x['scores'])>near_margin:continue
-            separation=diff(x,y)
-            if separation is None or separation>=.001:
-                yt=mesh(model.build(y['q'])) if np.any(y['q']!=model.q) else tri
-                contrast=transition_evidence(fit,groups,yt,y['R'],t,x['R'],trusted=True)
-                a2=float(np.degrees(np.linalg.norm(Rotation.from_matrix(x['R']@y['R'].T).as_rotvec())))
-                ok,_=pose_change_authorized(contrast,a2,ambiguous=True)
-                if not ok:competing.append(dict(index=y['index'],geometry_difference=separation,score_gap=mean(y['scores'])-mean(x['scores'])))
-        amb=bool(competing)
-        ok,reason=pose_change_authorized(ev,angle,ambiguous=amb)
-        if amb and any(y['index']==identity['index'] for y in competing):ok=False;reason='original_pose_not_distinguished'
-        decision.append(dict(index=x['index'],angle_deg=angle,accepted=bool(ok),reason=reason,evidence=ev,competing=competing))
-        if ok:chosen=x;ambiguous|=amb;break
+        ok,reason=pose_change_authorized(evidence,angle,ambiguous=ambiguous)
+        # A tentative basin can survive a silhouette conflict if local
+        # evidence independently explains it. Final pose authorization at
+        # the optimized shape is still mandatory and has no such exception.
+        if not ok and reason=='contradictory_views' and not ambiguous:
+            views=evidence['views']
+            from observation13 import axis_count
+            support=[i for i,v in enumerate(views) if v['edge_supported'] and v['merit_gain']>0]
+            opposed=[v for v in views if v['status']=='opposes']
+            if axis_count(fit,support)>=2 and all(v['edge_supported'] and v['merit_gain']>0 for v in opposed):
+                ok=True;reason='provisional_local_consensus'
+        gap=mean(diff)
+        rivals=[y['index'] for y in retained if y is not x and
+                mean(y['scores'])-mean(x['scores'])<max(.004,.04*mean(x['scores']))]
+        if rivals:ok=False;reason='competing_profile'
+        if not fit_gate(start,x['scores'],weights=weights,groups=groups):
+            ok=False;reason='profile_not_consistent'
+        decisions.append(dict(index=x['index'],accepted=bool(ok),reason=reason,
+                              gap=gap,competing=rivals,evidence=evidence))
+        if ok:
+            chosen=x
+            break
         ambiguous=True
-    events.append(dict(stage='orientation_search',evaluated=len([x for x in rows if x['index']>=0]),planned=24,
-        beam=[dict(index=x['index'],coarse_scores=x['coarse'].tolist(),profiled_scores=x['scores'].tolist(),profiled_parameters=x['q'].tolist()) for x in retained],
-        probe_used=bool(probe_ok and len(branch_results)==len(retained)),
-        coarse_hypotheses=[dict(index=x['index'],scores=x['coarse'].tolist(),rotation=x['R'].tolist()) for x in ranked]))
-    events.append(dict(stage='orientation',accepted=chosen is not identity,chosen_index=chosen['index'],ambiguous=bool(ambiguous),decision=decision))
+    events=[dict(stage='orientation_search',evaluated=len(rows),planned=24,
+        sweep_seconds=sweep,anchors=anchors,anchor_best=prefix[0]['index'],
+        profiles=profiles,probe_used=any(p.get('solver') for p in profiles),
+        coarse_hypotheses=[dict(index=x['index'],scores=x['coarse'].tolist(),rotation=x['R'].tolist()) for x in ranked],
+        beam=[dict(index=x['index'],coarse_scores=x['coarse'].tolist(),profiled_scores=x['scores'].tolist(),
+                   profiled_parameters=x['q'].tolist()) for x in retained]),
+        dict(stage='orientation',accepted=chosen is not original,chosen_index=chosen['index'],
+             ambiguous=ambiguous,decision=decisions)]
     return chosen['q'].copy(),chosen['R'].copy(),ambiguous,events
+
 
 def profile_coordinate(model,q,R,frame,active,J,V,attrs,deadline,*,trusted,pose_ambiguous,visited=None):
     """Bounded approximate conditional profile. Probe actual CAD geometry;
@@ -622,7 +659,20 @@ def profile_coordinate(model,q,R,frame,active,J,V,attrs,deadline,*,trusted,pose_
                 a=probe(d)
                 if a is not None:values.append(a)
             assessment=profile_identifiability(values)
-            rec=dict(field=name,coordinate_kind='log_dimension',conditional_rank=int(B.shape[1]),samples=[dict(offset=x['offset'],cost=x['cost']) for x in sorted(values,key=lambda x:x['offset'])],**assessment)
+            precise=[]
+            if (assessment['status']=='ambiguous_minimum' and trusted and
+                    all(v.original_size>128 and v.v.get('projection')=='orthographic' for v in frame.views)):
+                # Check aliasing on the same fits, never audit. Accept only
+                # a separated optimum in the same direction at native scale.
+                high=[View(v.v,maxsize=256,cache_size=1) for v in frame.views]
+                for x in values:
+                    if time.monotonic()>=deadline:break
+                    precise.append(dict(offset=x['offset'],cost=mean(scores(high,x['tri'],R))))
+                if len(precise)==len(values):
+                    refined=profile_identifiability(precise)
+                    if refined['status']=='bounded_minimum' and refined['best']*assessment['best']>0:
+                        assessment=dict(refined,disambiguated_at_source=True)
+            rec=dict(field=name,source_profile=precise,coordinate_kind='log_dimension',conditional_rank=int(B.shape[1]),samples=[dict(offset=x['offset'],cost=x['cost']) for x in sorted(values,key=lambda x:x['offset'])],**assessment)
             best=None
             # Full-range profile estimates identifiability; bounded trust
             # step commits only after actual per-view support/contradiction.
@@ -653,15 +703,15 @@ def profile_coordinate(model,q,R,frame,active,J,V,attrs,deadline,*,trusted,pose_
             if not trials or not trials[-1].get('authorized'):model._dimension_limits[key]=old_limit
     return None,dict(trials=trials,accepted=False,reason='no_identified_supported_profile')
 
-def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_candidate=None,preanalysis=None,allow_reparam=True,return_proposal=False,max_seconds=180,structural_ai=False,structural_provider=None,view_cache=None,initial_mesh=None,_pose_seed=None,_branch_probe=False):
+def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_candidate=None,preanalysis=None,allow_reparam=True,return_proposal=False,max_seconds=180,structural_ai=False,structural_provider=None,view_cache=None,initial_mesh=None,_pose_seed=None,_branch_probe=False,_samples=None):
     from observation13 import EvidenceFrame,scores,transition_evidence,profile_identifiability,protected_feature_conflicts,pose_change_authorized
     from analysis13 import FaceTracker
     from observation13 import band_guard,band_evidence
     adaptive=iterations is None
     schedule=adaptive and not _branch_probe
     block_size=8
-    costs=[]
-    derivative_cache=collections.OrderedDict()
+    costs=[];field_cost={}
+    derivative_cache=collections.OrderedDict() if _samples is None else _samples
     def sample(offset):
         k=offset.tobytes()
         if k not in derivative_cache:
@@ -790,11 +840,14 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
         limit=4 if _branch_probe else block_size if schedule else 24
         if schedule and costs:
             limit=min(limit,max(1,int(.52*(search_deadline-time.monotonic())/max(.01,np.median(costs)))))
-        order=sorted(range(len(q)),key=lambda j:(j in tried,-salience.get(j,0),j))
+        # Spend later blocks on independent, high projected gain per second.
+        def priority(j):
+            return salience.get(j,0.)/max(.001,field_cost.get(j,1.))
+        order=sorted(range(len(q)),key=lambda j:(j in tried,-priority(j),j))
         if schedule and len(order)>limit and hasattr(model,'originating_operations'):
             links=[set(model.originating_operations(f[0])) for f in model.fields]
             anchor=links[order[0]]
-            order.sort(key=lambda j:(j in tried,not bool(anchor & links[j]),-salience.get(j,0)))
+            order.sort(key=lambda j:(j in tried,not bool(anchor & links[j]),-priority(j)))
         order=order[:limit]
         # Reserve a material share of the remaining wall time for solving,
         # candidate checking and further passes. A partial but stable
@@ -823,7 +876,7 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
                     found=True;break
                 except (ValueError,Unsupported,RuntimeError):continue
             if not found:salience[j]=0.
-            costs.append(time.monotonic()-field_start)
+            field_cost[j]=time.monotonic()-field_start;costs.append(field_cost[j])
         if schedule and derivative_processed==0:
             convergence='insufficient_probe_budget'
             events.append(dict(stage='budget',reason='estimated derivative exceeds remaining allocation'))
@@ -836,6 +889,7 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
         if ortho_mode:
             for ax in np.eye(3):
                 h=.025;N.append((resid(tris,Rotation.from_rotvec(ax*h).as_matrix()@R)-resid(tris,Rotation.from_rotvec(-ax*h).as_matrix()@R))/(2*h))
+            N.append(frame.zoom_column(tris,R))
         stage='joint'
         use=np.arange(len(active))
         if iterations>=3 and i==0:
@@ -849,6 +903,12 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
         from observation13 import BlockNuisance
         projector=BlockNuisance(local_blocks,N)
         J,U,s,V,rp,authority=frame.authorize(J,projector,allow_single_depth=trusted and not pose_ambiguous)
+        leverage=np.sum(V**2,axis=0)
+        for k,j in enumerate(active):
+            gain=float(J[:,k]@rp)**2/(float(J[:,k]@J[:,k])+.015**2)
+            salience[j]=float(leverage[k]*(gain+.1*attrs[k]['local_evidence']))
+        authority['observable_fraction']=leverage.tolist()
+        authority['gain_per_second']=[priority(j) for j in active]
         authority['information']={'fields':[model.fields[j][0] for j in active],
             'matrix':(J.T@J).tolist(),'ridge':.015,'frame':'fit_linearization',
             'at_parameters':q.tolist(),'rotation':R.tolist(),'host_fields':[f[0] for f in model.fields],
@@ -880,7 +940,7 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
                 if used_single_depth:
                     support=transition_evidence(fit,groups,tris,R,t,R,trusted=trusted)
                     if support['oppose_groups'] or (not support['metric_groups'] and len(support['support_groups'])<2):continue
-                if adaptive:
+                if adaptive or _branch_probe:
                     _,new_rp,_=project_nuisance(np.empty((len(rp),0)),projector,frame.vector(t,R))
                     pred=float(rp@rp-(rp+J@(scale*d[active]))@(rp+J@(scale*d[active])))
                     if pred<=1e-10:continue
@@ -904,7 +964,7 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
                         new=scores(fit,t,R)
                         independent=sum(any(b[j]-new[j]>.0005 for j in g) for g in groups)
                         if independent>=2 and fg(b,new,eps=.0015):
-                            if adaptive:
+                            if adaptive or _branch_probe:
                                 _,actual,_=project_nuisance(np.empty((len(rp),0)),projector,frame.vector(t,R))
                                 if actual@actual>=rp@rp:continue
                             pool.append((mean(new),cand,t,candidate_geometry))
@@ -961,6 +1021,15 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
         route.update(eligible=False,reason='continuous_budget_exhausted')
     if route['eligible'] and (len(tried)<len(model.q) or (route.get('profile_unresolved_parameters') and any(e.get('accepted') for e in numeric))):
         route.update(eligible=False,reason='resolve_continuous_ambiguity_first')
+    # A flat, fully observable parameter profile with no gain is consistent
+    # with exhausted continuous edits. Ambiguous/under-sampled ones are not.
+    unresolved=any(t['status'] in ('ambiguous_minimum','insufficient_samples')
+                   for e in events if e['stage']=='profile' for t in e.get('trials',[]))
+    if route['eligible'] and (stagnant<2 or len(numeric)<2 or
+                              any(x.get('accepted') or x.get('unexplained_fraction',0)<.35
+                                  for x in numeric[-2:]) or unresolved or
+                              (route['profile_unresolved_parameters'] and numeric[-1].get('rank',0)<len(model.q))):
+        route.update(eligible=False,reason='continuous_exhaustion_unconfirmed')
     route_reason=route['reason'];extra_calls=0;mock_calls=0
     if structural_candidate is not None:
         if route['eligible'] and not timed_out():
@@ -1011,7 +1080,7 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
                 safeguards.update(large_pose_supported=bool(ok),large_pose_reason=why)
                 if not ok:safeguards['allowed']=False
             if ortho_mode and trusted and (np.any(q) or angle>1e-6 or selected is not None):
-                band=band_guard(fit,audit,baseline_mesh,tris,R)
+                band=band_guard(fit,audit,baseline_mesh,tris,R,shape=current_shape,ambiguous=pose_ambiguous)
                 safeguards['resolved_evidence']=band
                 if not band['allowed']:safeguards['allowed']=False
             if mean(start)<.20:

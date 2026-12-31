@@ -102,9 +102,16 @@ def transition_evidence(views,groups,oldmesh,oldR,newmesh,newR,*,trusted=False):
         status='opposes' if contradict else 'supports' if (envelope_ok or edge_ok or depth_ok) and motion>0 else 'not_sensitive' if sil_change<.002 and n<4 and depth_pixels<4 else 'weak'
         per.append(dict(status=status,merit_gain=motion,silhouette_change=sil_change,silhouette_gain=sil_gain,interior_gain=edge_gain,edge_good=ng,edge_bad=nb,edge_spread=spread,edge_supported=edge_ok,metric_depth_supported=depth_ok,metric_depth_gain=depth_gain,metric_depth_pixels=depth_pixels,envelope_supported=envelope_ok,metric_depth_lost=lost_depth))
     def grouped(pred):return [i for i,g in enumerate(groups) if any(pred(per[j]) for j in g)]
+    envelope=grouped(lambda x:x['envelope_supported'] and x['status']!='opposes')
+    if all(v.v.get('projection')=='orthographic' for v in views):
+        # Opposite rays can resolve different inner edges but share an outline.
+        chosen=[]
+        for k in envelope:
+            if axis_count(views,[groups[i][0] for i in chosen+[k]])>len(chosen):chosen.append(k)
+        envelope=chosen
     return dict(views=per,support_groups=grouped(lambda x:x['status']=='supports'),
                 oppose_groups=grouped(lambda x:x['status']=='opposes'),
-                envelope_groups=grouped(lambda x:x['envelope_supported'] and x['status']!='opposes'),
+                envelope_groups=envelope,
                 inner_groups=grouped(lambda x:x['edge_supported'] and x['status']!='opposes'),
                 metric_groups=grouped(lambda x:x['metric_depth_supported'] and x['status']!='opposes'))
 
@@ -203,11 +210,30 @@ class EvidenceFrame:
             amp=abs(r)*math.sqrt(v.mask.size/max(self.weights[j],1e-12))
             huber=np.minimum(1.,.65/np.maximum(amp,1e-9))
             scales.append(np.sqrt(support*huber))
+        # Opposite orthographic silhouettes are the same measurement.
+        # Preserve directed interior evidence. Normalize by total axis mass.
+        self.axes=None
+        if views and all(v.v.get('projection')=='orthographic' for v in views):
+            self.axes=axis_groups(views)
+            mass=np.zeros(len(views))
+            for g in self.axes:
+                n=len({group_ids[j] for j in g})
+                mass[g]=self.weights[g]/n
+            mass/=mass.sum()
+            for j,v in enumerate(views):
+                scales[j][:v.mask.size]*=math.sqrt(mass[j]/self.weights[j])
         self.scale=np.concatenate(scales)
         self.residual=self.raw*self.scale
         self.scores=np.asarray(self.scores)
     def vector(self,tris,R):
         return np.concatenate([v.residual(tris,R)*math.sqrt(w) for v,w in zip(self.views,self.weights)])*self.scale
+    def zoom_column(self,tris,R,h=.025):
+        # Global log half-width stress direction. No physical scale recovered.
+        def sample(sign):
+            return np.concatenate([v.residual(tris,R,dict(v.v,
+                parallel_scale=v.v.get('parallel_scale',.55)*math.exp(sign*h)))*math.sqrt(w)
+                for v,w in zip(self.views,self.weights)])*self.scale
+        return (sample(1)-sample(-1))/(2*h)
     def relative_depth_blocks(self):
         # One unknown per-view log-depth gauge for estimated depth.
         for j,v in enumerate(self.views):
@@ -259,6 +285,17 @@ class EvidenceFrame:
         for k,val in enumerate(s):
             energy=np.bincount(self.row_group,weights=U[:,k]**2,minlength=len(self.groups)).tolist()
             group_support=sum(x>=min_group_fraction for x in energy)
+            if getattr(self,'axes',None):
+                # Two directed groups on one axis cannot license a mask-only edit.
+                axis_energy=[]
+                edges=[]
+                for j,v in enumerate(self.views):
+                    sl=self.slices[j];a=U[sl,k];n=v.mask.size
+                    axis_energy.append(float(a[:n]@a[:n]))
+                    edges.append(float(a[n:]@a[n:]))
+                axes=sum(sum(axis_energy[j]+edges[j] for j in g)>=min_group_fraction for g in self.axes)
+                edge_groups=sum(sum(edges[j] for j in g)>=min_group_fraction for g in self.groups)
+                group_support=min(group_support,max(axes,edge_groups))
             depth_groups=[];depth_support_pixels=0
             # A single perspective view may constrain a local parameter if
             # independent metric depth (not VGGT confidence) is responsive
@@ -343,6 +380,18 @@ def robust_channels(view,state):
     return far,inner,float((m^o).sum()/max(1,(m|o).sum())-far)
 
 
+def axis_groups(views):
+    from view_geometry import basis
+    groups=[]
+    directions=[basis(v.v['front'])[2] for v in views]
+    for j,d in enumerate(directions):
+        for g in groups:
+            if abs(d@directions[g[0]])>math.cos(math.radians(5)):
+                g.append(j)
+                break
+        else:groups.append([j])
+    return groups
+
 def axis_count(views,indices):
     """An orthographic silhouette cannot distinguish opposite viewing rays."""
     from view_geometry import basis
@@ -367,35 +416,112 @@ def band_evidence(views,oldmesh,oldR,newmesh,newR):
                 per_view=g.tolist())
 
 
-def band_guard(fit,audit,oldmesh,newmesh,R):
+def feature_change(view,old,new,curved):
+    """Signed changes on visible pixels only. A depth jump is not a crease."""
+    from scipy.ndimage import binary_fill_holes
+    def dil(x):
+        return cv2.dilate(x.astype('uint8'),np.ones((3,3),np.uint8))>0
+    def far(x,y):
+        return int((x&~dil(y)).sum()+(y&~dil(x)).sum())
+    a,b,o=old['mask'],new['mask'],view.mask
+    area=max(1,int((a|b|o).sum()))
+    def channels(m):
+        outer=binary_fill_holes(m)
+        return outer,outer&~m
+    outer,hole=[(far(x,z)-far(y,z))/area for x,y,z in zip(channels(a),channels(b),channels(o))]
+    # Use actual movement of the visible feature as a finite secant. Count
+    # matching additions and removals in the changed footprint, not all edges.
+    def occlusion(s):
+        d=s['depth'];m=s['mask'];jump=np.zeros_like(m)
+        for axis in (0,1):
+            x=np.diff(d,axis=axis)
+            cut=(abs(x)>10*view.v.get('parallel_scale',.55)/max(m.shape))
+            cut&=np.take(m,range(1,m.shape[axis]),axis=axis)&np.take(m,range(m.shape[axis]-1),axis=axis)
+            lo=[slice(None)]*2;hi=lo.copy()
+            lo[axis]=slice(1,None);hi[axis]=slice(None,-1)
+            jump[tuple(lo)]|=cut;jump[tuple(hi)]|=cut
+        return dil(jump)
+    occ=occlusion(old)|occlusion(new)
+    wall=np.isin(new['ids'],curved) if new['ids'] is not None else np.zeros_like(b)
+    ea,eb=old['inner'],new['inner']
+    near=dil(view.inner)
+    add=eb&~dil(ea);remove=ea&~dil(eb)
+    good=(add&near)|(remove&~near)
+    bad=(add&~near)|(remove&near)
+    def vote(region):
+        return [int((region&good).sum()),int((region&bad).sum())]
+    wall=dil(wall)&~occ
+    local=vote(~occ&~wall);curves=vote(wall)
+    yes,no=np.add(local,curves).tolist()
+    confidence=float(view.v.get('confidence',1))
+    # Conservative margin, not a statistical independence assumption.
+    margin=(yes-no)*confidence-2*math.sqrt(yes+no)
+    resolved=robust_channels(view,old)[1]-robust_channels(view,new)[1]
+    edge_ok=bool(view.inner.sum()>=8 and yes+no>=12 and margin>0 and resolved>0)
+    raw=(int((a^o).sum())-int((b^o).sum()))/area
+    return dict(outer=outer,aperture=hole,raw=raw,edge=resolved,
+        local=local,curved_wall=curves,occlusion=vote(occ),margin=margin,
+        responsive_pixels=yes+no,edge_supported=edge_ok,confidence=confidence,
+        mask_before=far(a,o)/area,mask_after=far(b,o)/area,
+        visible_change=int((a^b).sum())/area)
+
+def band_guard(fit,audit,oldmesh,newmesh,R,*,shape=None,ambiguous=False):
     f=band_evidence(fit,oldmesh,np.eye(3),newmesh,R)
     a=band_evidence(audit,oldmesh,np.eye(3),newmesh,R)
-    # Edge disagreement and far silhouette deterioration are independent
-    # vetoes. Subpixel gains alone are unreliable under raster quantization.
+    curved=[] if shape is None else [i for i,x in enumerate(shape.Faces())
+                                      if x.geomType() in ('CYLINDER','CONE','TORUS')]
     reasons=[]
-    if a['worst_mask']<-.004 or f['worst_mask']<-.012:reasons.append('resolved_contour_loss')
-    if min(a['edge'],f['edge'])<-.05 and max(a['mask'],f['mask'])<.015:
-        reasons.append('interior_contradiction')
-    if f['axes']<2 and f['edge']<.025 and a['mask']<.002 and a['edge']<.025:
-        reasons.append('no_independent_resolved_gain')
-    # Stress the same frozen candidate under stroke-width uncertainty at
-    # original resolution. A one-pixel erosion is a nuisance hypothesis,
-    # never an alternative mask chosen to maximize the candidate's score.
-    stress=[]
+    stress=[];features={}
     for label,vs in (('fit',fit),('audit',audit)):
-        delta=[]
+        delta=[];changes=[]
         for v in vs:
+            high=View(v.v,maxsize=256,cache_size=0) if v.original_size>128 else v
+            old=high.evaluate(oldmesh,np.eye(3));new=high.evaluate(newmesh,R)
+            changes.append(feature_change(high,old,new,curved))
             if v.original_size<=128:continue
-            high=View(v.v,maxsize=256,cache_size=0)
             target=cv2.erode(high.mask.astype('uint8'),np.ones((3,3),np.uint8))>0
             if target.sum()<.5*high.mask.sum():continue
-            def mismatch(t,r):
-                m=high.evaluate(t,r)['mask']
+            def mismatch(m):
                 return float((m^target).sum()/max(1,int((m|target).sum())))
-            delta.append(mismatch(oldmesh,np.eye(3))-mismatch(newmesh,R))
+            delta.append(mismatch(old['mask'])-mismatch(new['mask']))
         if delta:stress.append(dict(split=label,gain=float(np.mean(delta)),worst=min(delta)))
-    if any(x['gain']<-.004 for x in stress):reasons.append('boundary_uncertainty')
-    return dict(allowed=not reasons,reasons=reasons,fit=f,audit=a,stroke_test=stress)
+        features[label]=changes
+    # Audit can authorize local evidence only from axes unseen during fit.
+    independent=[i for i,v in enumerate(audit) if axis_count(fit+[v],range(len(fit)+1))>
+                 axis_count(fit,range(len(fit)))]
+    def supports(vs,rows,ids):
+        return axis_count(vs,[j for j in ids if rows[j]['edge_supported']])
+    local_fit=supports(fit,features['fit'],range(len(fit)))
+    local_audit=supports(audit,features['audit'],independent)
+    combined=features['fit']+features['audit']
+    # The observed boundary at source resolution must itself be preserved.
+    # An erosion-only conflict cannot override corroborated internal edges.
+    safe_boundary=all(min(x['outer'],x['aperture'])>=-.001 and x['raw']>=-.001
+                      for x in combined)
+    local_certificate=bool(local_fit>=2 and local_audit>=1 and safe_boundary and not ambiguous)
+    large=bool(np.trace(R)<1+2*math.cos(math.radians(8)))
+    if large:
+        # A global frame change needs to explain more resolved error than
+        # it leaves unexplained, separately on independent audit and fit.
+        for label,rows in features.items():
+            visible=[x for j,x in enumerate(rows) if label=='fit' or j in independent]
+            if not visible or sum(x['mask_before']-2*x['mask_after'] for x in visible)<=0:
+                reasons.append('unresolved_pose_'+label)
+        if ambiguous:reasons.append('pose_ambiguity')
+    for label,low,threshold in [('fit',f,.012),('audit',a,.004)]:
+        for x,y in zip(features[label],low['per_view']):
+            if min(x['outer'],x['aperture']) < -threshold or (y[0]<-threshold and not local_certificate):
+                reasons.append('resolved_contour_loss')
+                break
+    if min(a['edge'],f['edge'])<-.05 and max(a['mask'],f['mask'])<.015:
+        reasons.append('interior_contradiction')
+    if f['axes']<2 and f['edge']<.025 and a['mask']<.002 and a['edge']<.025 and not local_certificate:
+        reasons.append('no_independent_resolved_gain')
+    if any(x['gain']<-.004 for x in stress) and not local_certificate:
+        reasons.append('boundary_uncertainty')
+    return dict(allowed=not reasons,reasons=list(dict.fromkeys(reasons)),fit=f,audit=a,
+                stroke_test=stress,features=features,local_fit_axes=local_fit,
+                local_audit_axes=local_audit,local_certificate=local_certificate)
 
 
 def rank_observations(information,candidates,*,ridge=.015,limit=1):

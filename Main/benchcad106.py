@@ -3,12 +3,12 @@
 if __name__ == "__main__":
     import os, sys
     from pathlib import Path
-    release = os.environ.get("GEAR_VERSION", "1.5.0")
-    if release in ("1.4.2", "1.3.2"):
-        script = Path(__file__).resolve().parents[1] / ("baseline142" if release == "1.4.2" else "baseline132") / Path(__file__).name
+    release = os.environ.get("GEAR_VERSION", "1.6.0")
+    if release in ("1.4.2", "1.5.0"):
+        script = Path(__file__).resolve().parents[1] / ("baseline142" if release == "1.4.2" else "baseline150") / Path(__file__).name
         os.execv(sys.executable, [sys.executable, "-X", "utf8", str(script), *sys.argv[1:]])
-    if release != "1.5.0":
-        raise SystemExit("GEAR_VERSION must be 1.5.0, 1.4.2 or 1.3.2")
+    if release != "1.6.0":
+        raise SystemExit("GEAR_VERSION must be 1.6.0, 1.5.0 or 1.4.2")
 
 import argparse
 import json
