@@ -3,16 +3,11 @@ if __name__ == "__main__":
     import os, sys
     from pathlib import Path
     release = os.environ.get("GEAR_VERSION", "ECHO")
-    if release in ("1.4.2", "1.5.0"):
-        script = Path(__file__).resolve().parents[1] / ("baseline142" if release == "1.4.2" else "baseline150") / Path(__file__).name
-        os.execv(sys.executable, [sys.executable, "-X", "utf8", str(script), *sys.argv[1:]])
     if release == "1.6.0":
-        script = Path(__file__).resolve().parents[2] / "GEAR-CAD" / "Main" / Path(__file__).name
-        if not script.is_file() or script.resolve()==Path(__file__).resolve():
-            raise SystemExit("Use the separate 1.6.0 checkout")
+        script = Path(__file__).resolve().parents[1] / "baseline160" / Path(__file__).name
         os.execv(sys.executable, [sys.executable, "-X", "utf8", str(script), *sys.argv[1:]])
-    if release != "ECHO":
-        raise SystemExit("GEAR_VERSION must be ECHO, 1.6.0, 1.5.0 or 1.4.2")
+    elif release != "ECHO":
+        raise SystemExit("GEAR_VERSION must be ECHO or 1.6.0")
 
 from pathlib import Path
 import argparse, json, os, subprocess, sys
@@ -23,7 +18,7 @@ from astra10 import config as ai_config, profile as ai_profile
 from solid09 import camera,png
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parent
-ASSETS=ROOT.parent/'GEAR-CAD' if (ROOT.parent/'GEAR-CAD').is_dir() else ROOT
+ASSETS=ROOT
 import itertools
 import hashlib
 import datetime

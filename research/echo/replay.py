@@ -7,7 +7,7 @@ import sys
 
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[1]
-DATA=ROOT.parent/'GEAR-CAD/results/pilot160/duct_elbow'
+DATA=ROOT/'results/pilot160/duct_elbow'
 EXAMPLE=HERE/'fit_only_example.json'
 
 

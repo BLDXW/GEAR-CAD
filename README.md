@@ -1,6 +1,6 @@
 # GEAR-CAD ECHO v1.1 · 回声
 
-本地实验分支 `lab/echo`，从 1.6.0 工作区源码快照 `12630a2` 派生。主线继续在 `D:\GEAR-CAD`。本目录复用相邻主线的 Python 环境、可选权重和 CRAFT 安装，实验结果单独存放。没有将 ECHO 注册为正式发布版本。
+主线为 ECHO v1.1。默认入口为 GEAR10.bat，纯几何对照请用 GEAR-1.6.0.bat。参见 [超算单文件脚本与使用说明](delivery/README.md)。
 
 - [v1.1 研究记录、使用边界与验证](research/echo/V11.md) · [逐件结果](research/echo/v11_cases.csv) · [测试记录](research/echo/v11_tests.txt)
 - [初版 ECHO 的离线验证](research/echo/REPORT.md) · [v1.1 设计记录](research/echo/NEXT.md)
@@ -14,10 +14,10 @@
 
 ## 本地使用
 
-在 PowerShell 里进入本目录，执行以下命令可离线检查入口，并复现弯管案例。后者使用已写好的示范回答，禁止网络，读取相邻项目的 pilot160 缓存。每次创建独立的 results/demo_* 目录。
+在 PowerShell 里进入本目录，执行以下命令可离线检查入口，并复现弯管案例。后者使用已写好的示范回答，禁止网络，读取本项目的 pilot160 缓存。每次创建独立的 results/demo_* 目录。
 
 ```powershell
-Set-Location D:\GEAR-CAD-ECHO
+Set-Location D:\GEAR-CAD
 .\GEAR-ECHO.bat --version
 .\GEAR-ECHO.bat --self-test
 .\ECHO-REPLAY.bat
@@ -33,4 +33,4 @@ Set-Location D:\GEAR-CAD-ECHO
 
 只有显式指定 `--echo-ai` 或在图形界面确认二次请求时才会授权 ECHO 访问配置的服务，默认服务为 Kimi。该请求可能付费，会发送所选拟合照片、当前参数化 CAD 源码、相机信息和诊断图。首轮直接生成需要单独授权 `--direct`。执行修复和二次读取不能同时开启。CRAFT 默认关闭。不要把 1.6.0 的 `--structural-ai` 当成整体重建授权。
 
-正式验收前请阅读实验说明。原 1.5.0 源码保留在 [历史目录](baseline150/)。
+正式验收前请阅读实验说明。无 ECHO 对照保留在 [GEAR 1.6.0](baseline160/)。

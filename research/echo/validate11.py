@@ -30,7 +30,7 @@ def main():
     sys.addaudithook(block_network)
     sys.path.insert(0,str(ROOT/'Main'))
     import gear10
-    data=ROOT.parent/'GEAR-CAD/results/pilot160'/args.family
+    data=ROOT/'results/pilot160'/args.family
     source=data/'seed/source.txt'
     manifest={p.name:digest(p) for p in sorted((ROOT/'Main').glob('*.py'))}
     for arm in args.arms:

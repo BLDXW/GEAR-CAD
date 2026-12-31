@@ -21,7 +21,7 @@ def main():
     parser.add_argument('family')
     parser.add_argument('gear',type=Path)
     parser.add_argument('--data',type=Path,default=Path('D:/BenchCAD/BenchCAD106'))
-    parser.add_argument('--protocol',type=Path,default=ROOT.parent/'GEAR-CAD/research/mv160')
+    parser.add_argument('--protocol',type=Path,default=ROOT/'research/mv160')
     args=parser.parse_args()
     folder=args.gear.resolve()
     report=json.loads((folder/'report.json').read_bytes())

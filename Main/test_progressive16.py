@@ -22,8 +22,8 @@ class Progressive(unittest.TestCase):
     def views(self,fronts):
         return [d.View(x) for x in fixtures(self.m.initial,self.root,fronts)]
 
-    def test_vector_raster_matches_frozen_scalar(self):
-        path=Path(__file__).resolve().parents[1]/'baseline150/direct12.py'
+    def test_vector_raster_matches_frozen_160(self):
+        path=Path(__file__).resolve().parents[1]/'baseline160/direct12.py'
         spec=importlib.util.spec_from_file_location('frozen_scalar',path)
         old=importlib.util.module_from_spec(spec)
         spec.loader.exec_module(old)
