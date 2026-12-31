@@ -18,6 +18,7 @@ from pathlib import Path
 import argparse, json, os, subprocess, sys
 from craft091 import check,read,convert,fixture
 from correction10 import settings
+from echo_preview import TITLE
 from astra10 import config as ai_config, profile as ai_profile
 from solid09 import camera,png
 HERE=Path(__file__).resolve().parent
@@ -418,7 +419,7 @@ def main(argv=None):
     cli=argparse.ArgumentParser(epilog='Use gear10.py batch --help for offline generation plans and resume.')
     cli.add_argument('source',type=Path,nargs='?')
     cli.add_argument('--self-test',action='store_true')
-    cli.add_argument('--version',action='version',version='GEAR-CAD ECHO')
+    cli.add_argument('--version',action='version',version=TITLE)
     cli.add_argument('--benchcad',action='store_true',help='Known orthographic BenchCAD cameras, offline by default')
     cli.add_argument('--initial',type=Path,help='Existing initial.json for --benchcad')
     cli.add_argument('--benchcad-source',type=Path,help='Optional official scorer repository, evaluation after model selection only')
@@ -449,7 +450,7 @@ def main(argv=None):
         from tkinter import filedialog,messagebox,simpledialog
         root=tk.Tk()
         root.withdraw()
-        mode=simpledialog.askinteger("GEAR-CAD ECHO research preview",
+        mode=simpledialog.askinteger(TITLE,
             "1  离线自检（建议首次运行）\n2  已标定 工程\n3  照片 + 本地 plan.json 或 initial.json\n4  照片 + Kimi 直接 CadQuery 初建\n5  可选 CRAFT 初建\n输入模式编号",
             initialvalue=1,minvalue=1,maxvalue=5,parent=root)
         if mode is None:return

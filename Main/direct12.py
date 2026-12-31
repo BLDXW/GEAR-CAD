@@ -1074,6 +1074,11 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
                 numeric_committed=diagnostic=='numerical_update_committed',fit_before=start.tolist(),fit_final=final.tolist(),audit_before=audit0.tolist(),audit_final=af.tolist(),events=events,
                 commit_authorized=commit_authorized,commit_safeguards=safeguards,face_tracking=tracking,observation_cache=[v.stats() for v in fit+audit],audit_error=audit_error,time_budget_seconds=float(max_seconds),time_budget_reached=timed_out() or convergence=="insufficient_probe_budget",convergence_status=convergence,adaptive_iterations=adaptive,profiled_fields=sorted(profile_visited),candidate_fit_scores=candidate_fit.tolist(),rotation=R.tolist(),log_parameters=q.tolist(),scale_source='relative only; no independently measured physical scale',
                 structural_route='evidence_supported_review_candidate' if route['eligible'] else 'uncertain_or_no_numeric_evidence' if np.mean(final)>.035 else 'not_requested',edition='ECHO',echo_mode=route['mode'],structural_route_reason=route['reason'],structural_evidence=route,pose_ambiguous=pose_ambiguous,additional_api_calls=extra_calls,mock_proposal_calls=mock_calls)
+    from echo_preview import VERSION, review_preview
+    report['echo_version']=VERSION
+    report['review_preview']=review_preview(route,
+        pose_checked=any(e['stage']=='orientation_search' for e in events),
+        numeric_checked=bool(numeric),ambiguous=pose_ambiguous)
     report['stage_seconds']=dict(pose_and_setup=pose_finished-deadline+max(1.,float(max_seconds)),
         numeric_and_diagnosis=search_finished-pose_finished,echo=audit_start-search_finished,
         final_check=time.monotonic()-audit_start)

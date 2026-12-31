@@ -4,7 +4,7 @@ from observation13 import rank_observations, recommend_orthographic
 from direct12 import run, ParametricCAD
 from analysis13 import admit, analyze
 
-__version__ = "ECHO"
+from echo_preview import VERSION as __version__
 __all__ = ["recommend_orthographic", "rank_observations", "run_scene", "main", "run", "admit", "analyze", "ParametricCAD", "__version__"]
 
 def run_scene(scene_path, out, provider=None, **options):

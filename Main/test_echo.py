@@ -95,6 +95,18 @@ class Echo(unittest.TestCase):
         self.assertEqual(verified_repairs(self.F,self.F.tris,np.eye(3),diagnosis),0)
         self.assertEqual(verified_repairs(self.F,mesh(self.target.initial),np.eye(3),diagnosis),3)
 
+    def test_review_preview_is_report_only(self):
+        from echo_preview import review_preview
+        route=dict(after_pose=.25,fit_loss=.07,continuous_convergence='stalled',
+                   unidentifiable_local_parameters=['width'])
+        a=review_preview(route,pose_checked=True,numeric_checked=True,ambiguous=False)
+        self.assertTrue(a['report_only'])
+        self.assertFalse(a['A_after_pose']['flagged'])
+        self.assertTrue(a['B_after_geometry']['flagged'])
+        b=review_preview(route,pose_checked=False,numeric_checked=False,ambiguous=True)
+        self.assertIsNone(b['A_after_pose']['flagged'])
+        self.assertIsNone(b['B_after_geometry']['flagged'])
+
     def test_mock_rebuild_full_native(self):
         source=self.path/'initial.py'
         source.write_text(self.base.source)
@@ -102,6 +114,11 @@ class Echo(unittest.TestCase):
         with patch('correction10.request_json',side_effect=AssertionError('offline')):
             r=run(source,self.views,out,trusted=True,structural_ai=True,structural_provider=self.response)
         self.assertTrue(r.get('structural_committed'),r.get('reason'))
+        from gear_api import __version__
+        self.assertEqual(r['echo_version'],__version__)
+        preview=json.loads((out/'report.json').read_bytes())['review_preview']
+        self.assertTrue(preview['B_after_geometry']['flagged'])
+        self.assertGreater(preview['B_after_geometry']['fit_loss'],np.mean(r['fit_final']))
         self.assertEqual((r['additional_api_calls'],r['mock_proposal_calls']),(0,1))
         self.assertEqual(len(list((out/'echo').glob('*.png'))),6)
         self.assertTrue((out/'echo/request.json').exists())
