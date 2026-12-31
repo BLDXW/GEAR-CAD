@@ -100,7 +100,7 @@ class Evidence(unittest.TestCase):
 
     def test_split_immutable(self):
         views=[dict(split='fit') for _ in range(3)]+[dict(split='audit')]
-        self.assertEqual(sum(v['split']=='fit' for v in generation_views(views)),4)
+        self.assertEqual(sum(v['split']=='fit' for v in generation_views(views)),3)
         self.assertEqual(views[-1]['split'],'audit')
         dense=views+[dict(split='fit')]
         self.assertEqual(generation_views(dense)[3]['split'],'audit')

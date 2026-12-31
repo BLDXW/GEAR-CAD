@@ -1,0 +1,16 @@
+{
+  "op": "rebuild",
+  "coordinates": "world",
+  "source": "import cadquery as cq\n\nradius = 78.0\nheight = 37.5\nwidth = 45.0\nwall = 2.3\nhorizontal = 22.0\nvertical = 10.0\n\ndef section(r, inner, span, extra):\n    return (cq.Workplane(\"XZ\", origin=(0, span/2, 0))\n        .moveTo(-r, -vertical-extra)\n        .lineTo(-r, 0)\n        .threePointArc((-r*0.70710678, r*0.70710678), (0, r))\n        .lineTo(horizontal+extra, r)\n        .lineTo(horizontal+extra, inner)\n        .lineTo(0, inner)\n        .threePointArc((-inner*0.70710678, inner*0.70710678), (-inner, 0))\n        .lineTo(-inner, -vertical-extra).close().extrude(span))\n\nouter = section(radius, radius-height, width, 0)\npassage = section(radius-wall, radius-height+wall, width-2*wall, 1)\nresult = outer.cut(passage)\n",
+  "diagnosis": {
+    "photo_structure": "Rectangular open end and vertical outlet connected by a quarter bend with short straight extensions.",
+    "prior_error": "Extruding a semicircular arch plus a flat foot misses both the offset inlet and the bend. The prior rotation follows that extrusion.",
+    "correction": "Sweep a rectangular hollow passage through a quarter circle using concentric arcs in world XZ and subtract the inner channel.",
+    "uncertainty": "Inner wall gauge, bend radius and straight lengths are approximate. Internal continuity is a hypothesis.",
+    "evidence_ids": [
+      "v1-missing-0",
+      "v3-missing-0",
+      "v4-missing-0"
+    ]
+  }
+}

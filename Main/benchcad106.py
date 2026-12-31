@@ -3,12 +3,17 @@
 if __name__ == "__main__":
     import os, sys
     from pathlib import Path
-    release = os.environ.get("GEAR_VERSION", "1.6.0")
+    release = os.environ.get("GEAR_VERSION", "ECHO")
     if release in ("1.4.2", "1.5.0"):
         script = Path(__file__).resolve().parents[1] / ("baseline142" if release == "1.4.2" else "baseline150") / Path(__file__).name
         os.execv(sys.executable, [sys.executable, "-X", "utf8", str(script), *sys.argv[1:]])
-    if release != "1.6.0":
-        raise SystemExit("GEAR_VERSION must be 1.6.0, 1.5.0 or 1.4.2")
+    if release == "1.6.0":
+        script = Path(__file__).resolve().parents[2] / "GEAR-CAD" / "Main" / Path(__file__).name
+        if not script.is_file() or script.resolve()==Path(__file__).resolve():
+            raise SystemExit("Use the separate 1.6.0 checkout")
+        os.execv(sys.executable, [sys.executable, "-X", "utf8", str(script), *sys.argv[1:]])
+    if release != "ECHO":
+        raise SystemExit("GEAR_VERSION must be ECHO, 1.6.0, 1.5.0 or 1.4.2")
 
 import argparse
 import json

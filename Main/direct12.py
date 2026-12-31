@@ -439,7 +439,7 @@ class View:
             missing=(self.depth_conf>0)&self.mask&~good
             dres[missing]=(1. if self.depth_reason=='metric' else .6)*np.sqrt(self.depth_conf[missing])
         residual=self.channels(m,inner,dres)
-        state=dict(mask=m,inner=inner,ids=ids,depth=depth,depth_residual=dres,residual=residual,
+        state=dict(render=im,mask=m,inner=inner,ids=ids,depth=depth,depth_residual=dres,residual=residual,
                    silhouette_loss=float(1-iou+.25*outline/p),interior_loss=float(interior),
                    guard=guard,merit=float(.65*guard+.35*(residual@residual)))
         for item in state.values():
@@ -545,7 +545,7 @@ def solve_pose_hypotheses(model,fit,fit_items,groups,weights,tri,start,deadline,
             t0=time.monotonic()
             try:
                 q,_,r=refine(model,fit_items,trusted=True,iterations=min(2,iterations),
-                    allow_reparam=False,return_proposal=True,max_seconds=seconds,
+                    return_proposal=True,max_seconds=seconds,
                     view_cache=dict(enumerate(fit)),initial_mesh=tri,_pose_seed=x['R'],
                     _branch_probe=True,_samples=cache)
                 if np.any(q!=model.q):
@@ -703,7 +703,7 @@ def profile_coordinate(model,q,R,frame,active,J,V,attrs,deadline,*,trusted,pose_
             if not trials or not trials[-1].get('authorized'):model._dimension_limits[key]=old_limit
     return None,dict(trials=trials,accepted=False,reason='no_identified_supported_profile')
 
-def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_candidate=None,preanalysis=None,allow_reparam=True,return_proposal=False,max_seconds=180,structural_ai=False,structural_provider=None,view_cache=None,initial_mesh=None,_pose_seed=None,_branch_probe=False,_samples=None):
+def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_candidate=None,preanalysis=None,echo_enabled=True,evidence_dir=None,return_proposal=False,max_seconds=180,structural_ai=False,structural_provider=None,view_cache=None,initial_mesh=None,_pose_seed=None,_branch_probe=False,_samples=None):
     from observation13 import EvidenceFrame,scores,transition_evidence,profile_identifiability,protected_feature_conflicts,pose_change_authorized
     from analysis13 import FaceTracker
     from observation13 import band_guard,band_evidence
@@ -791,6 +791,8 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
                 supported=contrast['axes']>=2 and contrast['mask']>.004 and contrast['edge']>-.02
                 events.append(dict(stage='fine_pose',angle=angle,accepted=supported,evidence=contrast))
                 if supported:R=rr
+    pose_finished=time.monotonic()
+    post_pose=mean(scores(fit,tris,R))
     # Estimated pinhole camera modes are nuisance variables. Project them out
     # instead of either moving the camera or disabling all shape refinement.
     if not trusted and ortho_mode:
@@ -828,7 +830,7 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
     for i in range(iterations):
         if timed_out():convergence='budget_exhausted';events.append({'stage':'budget','reason':'numeric time budget exhausted'});break
         if not len(q):convergence='no_parameters';break
-        if adaptive and i>=3 and stagnant>=2 and len(tried)>=len(model.q):
+        if adaptive and i>=2 and stagnant>=2 and len(tried)>=len(model.q):
             convergence='stalled';events.append({'stage':'convergence','reason':'two stalled passes after parameter coverage','passes':i});break
         if adaptive and i>=2 and float(mean(scores(fit,tris,R)))<.003:
             convergence='small_fit_residual';break
@@ -915,61 +917,29 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
             'source_sha256':hashlib.sha256(model.source.encode()).hexdigest() if model.source else None}
         for mode in authority['modes']:
             mode['parameter_direction']=[dict(field=model.fields[j][0],coefficient=float(v)) for j,v in zip(active,mode.pop('direction')) if abs(v)>.05]
-        if not len(s):
-            events.append({'stage':'numeric','phase':stage,'reason':'unobservable or single-view-only modes','derivative_attempted':derivative_processed,'solver_called':False,
-                           'parameter_attribution':dict(zip([model.fields[j][0] for j in active],attrs)),**authority})
-            stagnant+=1
-            if not _branch_probe and not timed_out() and deadline-time.monotonic()>2:
-                prof,info=profile_coordinate(model,q,R,frame,active,J,V,attrs,min(search_deadline,time.monotonic()+max(6,min(25,max_seconds*.15))),trusted=trusted,pose_ambiguous=pose_ambiguous,visited=profile_visited)
-                events.append(dict(stage='profile',**info))
-                if prof is not None:
-                    q,tris,current_geometry=prof['q'],prof['tri'],prof['geometry'];tracker.update(current_geometry);stagnant=0
-            continue
-        # r and J are both projected off the same nuisance span, with the same frozen evidence row scales.
-        from observation13 import project_nuisance
-        coeff=U.T@rp;step=-V.T@(coeff*s/(s*s+.015**2))
-        d=np.zeros(len(q));d[active]=step*min(1,trust_radius/max(np.max(abs(step)),1e-12))
         accepted=False;accepted_scale=None;trust_ratio=None
-        used_single_depth=any(m.get('authority')=='metric_depth_single' for m in authority['modes'])
-        for scale in (1.,.5,.25):
-            if timed_out():break
-            candidate=q+scale*d
-            try:candidate_geometry=model.build(candidate);t=mesh(candidate_geometry)
-            except (ValueError,Unsupported,RuntimeError):continue
-            if fg(b,scores(fit,t,R)):
-                if used_single_depth:
-                    support=transition_evidence(fit,groups,tris,R,t,R,trusted=trusted)
-                    if support['oppose_groups'] or (not support['metric_groups'] and len(support['support_groups'])<2):continue
-                if adaptive or _branch_probe:
-                    _,new_rp,_=project_nuisance(np.empty((len(rp),0)),projector,frame.vector(t,R))
-                    pred=float(rp@rp-(rp+J@(scale*d[active]))@(rp+J@(scale*d[active])))
-                    if pred<=1e-10:continue
-                    trust_ratio=float((rp@rp-new_rp@new_rp)/pred)
-                    if not np.isfinite(trust_ratio) or trust_ratio<.1:continue
-                accepted_scale=scale;q,tris,current_geometry=candidate,t,candidate_geometry;accepted=True;break
-        fallback=False
-        if not accepted and not timed_out():
-            # Nonlinear raster/Boolean response may defeat one linear step;
-            # search a few bounded directions *inside* the authorized span.
-            pool=[]
-            for mode in V[:min(2 if schedule else 3,len(V))]:
+        if len(s):
+            # r and J are both projected off the same nuisance span, with the same frozen evidence row scales.
+            from observation13 import project_nuisance
+            coeff=U.T@rp;step=-V.T@(coeff*s/(s*s+.015**2))
+            d=np.zeros(len(q));d[active]=step*min(1,trust_radius/max(np.max(abs(step)),1e-12))
+            used_single_depth=any(m.get('authority')=='metric_depth_single' for m in authority['modes'])
+            for scale in (1.,.5,.25):
                 if timed_out():break
-                d0=np.zeros(len(q));d0[active]=mode
-                for angle in (min(trust_radius,.06),.03):
-                    for sign in (-1,1):
-                        if timed_out():break
-                        cand=q+sign*angle*d0
-                        try:candidate_geometry=model.build(cand);t=mesh(candidate_geometry)
-                        except (ValueError,Unsupported,RuntimeError):continue
-                        new=scores(fit,t,R)
-                        independent=sum(any(b[j]-new[j]>.0005 for j in g) for g in groups)
-                        if independent>=2 and fg(b,new,eps=.0015):
-                            if adaptive or _branch_probe:
-                                _,actual,_=project_nuisance(np.empty((len(rp),0)),projector,frame.vector(t,R))
-                                if actual@actual>=rp@rp:continue
-                            pool.append((mean(new),cand,t,candidate_geometry))
-            if pool:
-                _,q,tris,current_geometry=min(pool,key=lambda x:x[0]);accepted=True;fallback=True
+                candidate=q+scale*d
+                try:candidate_geometry=model.build(candidate);t=mesh(candidate_geometry)
+                except (ValueError,Unsupported,RuntimeError):continue
+                if fg(b,scores(fit,t,R)):
+                    if used_single_depth:
+                        support=transition_evidence(fit,groups,tris,R,t,R,trusted=trusted)
+                        if support['oppose_groups'] or (not support['metric_groups'] and len(support['support_groups'])<2):continue
+                    if adaptive or _branch_probe:
+                        _,new_rp,_=project_nuisance(np.empty((len(rp),0)),projector,frame.vector(t,R))
+                        pred=float(rp@rp-(rp+J@(scale*d[active]))@(rp+J@(scale*d[active])))
+                        if pred<=1e-10:continue
+                        trust_ratio=float((rp@rp-new_rp@new_rp)/pred)
+                        if not np.isfinite(trust_ratio) or trust_ratio<.1:continue
+                    accepted_scale=scale;q,tris,current_geometry=candidate,t,candidate_geometry;accepted=True;break
         if accepted:
             try:tracker.update(current_geometry)
             except Exception:tracker.invalidate(current_geometry);events.append({'stage':'face_tracking','reason':'identity transfer unavailable'})
@@ -977,8 +947,11 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
         if adaptive:
             if not accepted or trust_ratio is not None and trust_ratio<.25:trust_radius=max(.035,.65*trust_radius)
             elif accepted_scale==1. and trust_ratio is not None and trust_ratio>.75:trust_radius=min(.22,1.25*trust_radius)
-        events.append({'stage':'numeric','phase':stage,'accepted':accepted,'authorized_search_fallback':fallback,'derivative_attempted':derivative_processed,'solver_called':True,'camera_nuisance_modes':projector.rank,'fields':[model.fields[j][0] for j in active],'parameter_attribution':dict(zip([model.fields[j][0] for j in active],attrs)),'trust_radius_next':trust_radius,'trust_ratio':trust_ratio,'linearization_partial':derivative_processed<len(order),'requested_derivatives':len(order),**authority})
-        if not accepted and not _branch_probe and not timed_out() and deadline-time.monotonic()>2:
+        events.append({'stage':'numeric','phase':stage,'accepted':accepted,'derivative_attempted':derivative_processed,'solver_called':bool(len(s)),'camera_nuisance_modes':projector.rank,'fields':[model.fields[j][0] for j in active],'parameter_attribution':dict(zip([model.fields[j][0] for j in active],attrs)),'trust_radius_next':trust_radius,'trust_ratio':trust_ratio,'linearization_partial':derivative_processed<len(order),'requested_derivatives':len(order),**authority})
+        # One optional nonlinear profile for unresolved small features.
+        # Do not exhaust a grossly mismatched model with coordinate scans.
+        if (not accepted and not _branch_probe and not profile_visited and mean(b)<=.25
+                and len(tried)==len(q) and not timed_out() and search_deadline-time.monotonic()>2):
             prof,info=profile_coordinate(model,q,R,frame,active,J,V,attrs,min(search_deadline,time.monotonic()+max(6,min(25,max_seconds*.15))),trusted=trusted,pose_ambiguous=pose_ambiguous,visited=profile_visited)
             events.append(dict(stage='profile',**info))
             if prof is not None:
@@ -988,80 +961,70 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
     if timed_out():convergence='budget_exhausted'
     numeric=[e for e in events if e['stage']=='numeric']
     final=scores(fit,tris,R);selected=None;selected_reason=None
-    # If the source graph did not authorize an effective deformation, attempt
-    # an independent exact inverse representation of the same starting solid.
-    # Its child search uses fit views only; audit is evaluated once by parent.
-    if iterations and allow_reparam and not timed_out() and deadline-time.monotonic()>8 and len(model.fields)>0 and np.mean(final)>.035 and not any(e.get('accepted') for e in numeric):
-        try:
-            from analysis13 import infer_exact
-            alternate,admission=infer_exact(model.initial)
-            if alternate is not None and alternate.source!=model.source and alternate.fields:
-                aq,ar,rr=refine(alternate,[v for v in items if v['split']=='fit'],trusted=trusted,iterations=2,pose=pose,allow_reparam=False,return_proposal=True,max_seconds=max(1,deadline-time.monotonic()))
-                at=mesh(alternate.build(aq));ascore=scores(fit,at,ar)
-                use=bool(rr.get('numeric_candidate_accepted') and fg(final,ascore))
-                events.append({'stage':'reparameterization','attempted':True,'accepted':use,'kind':admission.get('kind'),'numeric_solver_called':rr.get('numeric_solver_called',False),'parameter_count':len(alternate.fields)})
-                if use:
-                    selected=alternate;selected_reason='exact_reparameterization';q,R,tris,final=aq,ar,at,ascore
-            else:events.append({'stage':'reparameterization','attempted':True,'accepted':False,'reason':'no distinct certified representation'})
-        except Exception as exc:events.append({'stage':'reparameterization','attempted':True,'accepted':False,'reason':type(exc).__name__+': '+str(exc)[:160]})
-    # Final localized residual uses the same EvidenceFrame as authorization.
-    current_model=selected if selected is not None else model
-    current_shape=current_model.build(q) if selected is not None else current_geometry
-    if selected_reason=='exact_reparameterization':
-        try:tracker.update(current_shape)
-        except Exception:tracker.invalidate(current_shape)
+    from structural13 import diagnose,propose_edit
+    from observation13 import axis_count
+    current_shape=current_geometry
+    if return_proposal:
+        # A pose or rebuild probe is fit-only. Never recurse into routing or audit.
+        return q,R,dict(numeric_solver_called=any(x.get('solver_called') for x in numeric),
+                        convergence_status=convergence,events=events)
     last_frame=frame_for(current_shape,tris,R,tracker.snapshot())
-    # A selected alternative representation or accepted final numerical
-    # update has not yet exhausted its continuous correction directions.
-    route=last_frame.route(trusted=trusted,commit_authorized=commit_authorized,
-                           numeric_info=numeric,pose_ambiguous=pose_ambiguous,convergence=convergence,profile_info=[e for e in events if e.get('stage')=='profile'])
-    if selected_reason=='exact_reparameterization':
-        route.update(eligible=False,reason='numeric_reparameterization_still_progressing')
-    if convergence=='insufficient_probe_budget':
-        route.update(eligible=False,reason='continuous_budget_exhausted')
-    if route['eligible'] and (len(tried)<len(model.q) or (route.get('profile_unresolved_parameters') and any(e.get('accepted') for e in numeric))):
-        route.update(eligible=False,reason='resolve_continuous_ambiguity_first')
-    # A flat, fully observable parameter profile with no gain is consistent
-    # with exhausted continuous edits. Ambiguous/under-sampled ones are not.
-    unresolved=any(t['status'] in ('ambiguous_minimum','insufficient_samples')
-                   for e in events if e['stage']=='profile' for t in e.get('trials',[]))
-    if route['eligible'] and (stagnant<2 or len(numeric)<2 or
-                              any(x.get('accepted') or x.get('unexplained_fraction',0)<.35
-                                  for x in numeric[-2:]) or unresolved or
-                              (route['profile_unresolved_parameters'] and numeric[-1].get('rank',0)<len(model.q))):
-        route.update(eligible=False,reason='continuous_exhaustion_unconfirmed')
-    route_reason=route['reason'];extra_calls=0;mock_calls=0
-    if structural_candidate is not None:
-        if route['eligible'] and not timed_out():
-            try:
-                from structural13 import localized_edit
-                proposal=ParametricCAD(structural_candidate)
-                localized,loc=localized_edit(last_frame,current_shape,proposal.initial,R,route)
-                pt=mesh(proposal.initial);candidate_scores=scores(fit,pt,R)
-                if localized and fg(final,candidate_scores,eps=.003):
-                    selected=proposal;selected_reason='structural';q=proposal.q.copy();tris=pt;final=candidate_scores
-                events.append({'stage':'structural_candidate','fit_selected':selected_reason=='structural','localization':loc})
-            except Exception as exc:events.append({'stage':'structural_candidate','fit_selected':False,'reason':type(exc).__name__+': '+str(exc)[:160]})
-        else:events.append({'stage':'structural_candidate','fit_selected':False,'reason':route_reason})
-    # Explicit opt-in only. The same observation frame and the same fit
-    # gate decide admission; the unique independent audit remains below.
-    if structural_ai and route['eligible'] and selected_reason!='structural' and not timed_out() and current_model.source:
+    route=diagnose(last_frame,trusted=trusted,authorized=commit_authorized,ambiguous=pose_ambiguous,
+                   passes=numeric,profiles=[e for e in events if e['stage']=='profile'],
+                   convergence=convergence,covered=len(tried)==len(q),stalled=stagnant,
+                   enabled=bool(echo_enabled and pose and iterations and model.source))
+    route.update(after_pose=post_pose,continuous_gain=post_pose-mean(final))
+    search_finished=time.monotonic()
+    extra_calls=mock_calls=0
+    if route['eligible'] and not timed_out():
+        t0=time.monotonic()
+        info=dict(stage='echo',mode=route['mode'],fit_selected=False)
+        def bounded_proposer(req,images):
+            nonlocal extra_calls,mock_calls
+            remaining=search_deadline-time.monotonic()
+            if remaining<3:raise TimeoutError('insufficient proposal budget')
+            if extra_calls+mock_calls:raise ValueError('single proposal budget')
+            if structural_provider is not None:
+                mock_calls+=1;return structural_provider(req,images)
+            from correction10 import request_json
+            extra_calls+=1
+            return request_json(req,images,cap=4096,timeout=.65*remaining)
         try:
-            from structural13 import propose_edit
-            def bounded_proposer(req,images):
-                nonlocal extra_calls,mock_calls
-                if extra_calls+mock_calls>=1:raise ValueError('single proposal budget')
-                if structural_provider is not None:
-                    mock_calls+=1;return structural_provider(req,images)
-                from correction10 import request_json
-                extra_calls+=1;return request_json(req,images,cap=4096)
-            proposal,info=propose_edit(last_frame,current_model,q,R,route,provider=bounded_proposer)
+            proposal,detail=propose_edit(last_frame,model,q,R,route,bounded_proposer if structural_ai else None,
+                                         directory=evidence_dir,cached=structural_candidate)
+            info.update(detail)
+            if timed_out():raise TimeoutError('proposal budget exhausted')
             if proposal is not None:
-                pt=mesh(proposal.initial);candidate_scores=scores(fit,pt,R)
-                if fg(final,candidate_scores,eps=.003):
-                    selected=proposal;selected_reason='structural';q=proposal.q.copy();tris=pt;final=candidate_scores
-            events.append({'stage':'structural_ai','fit_selected':selected_reason=='structural',**info})
-        except Exception as exc:events.append({'stage':'structural_ai','fit_selected':False,'reason':type(exc).__name__+': '+str(exc)[:160]})
+                pr=np.eye(3) if detail.get('coordinates')=='world' else R
+                pq=proposal.q.copy();pt=mesh(proposal.initial);ps=scores(fit,pt,pr)
+                info.update(raw_fit=ps.tolist(),incumbent_fit=final.tolist())
+                # Local CSG has already passed the spatial support test. A
+                # rebuild can use two bounded steps in the same source frame.
+                remaining=search_deadline-time.monotonic()
+                if route['mode']=='rebuild' and remaining>4 and mean(ps)>.003:
+                    trial,_,probe=refine(proposal,[v for v in items if v['split']=='fit'],
+                        trusted=trusted,iterations=2,return_proposal=True,max_seconds=.75*remaining,
+                        view_cache=dict(enumerate(fit)),initial_mesh=pt,_pose_seed=pr,_branch_probe=True)
+                    info['refinement']=probe
+                    tt=mesh(proposal.build(trial));ts=scores(fit,tt,pr)
+                    if fg(ps,ts):pq,pt,ps=trial,tt,ts
+                gains=final-ps
+                axes=axis_count(fit,np.flatnonzero(gains>.001))
+                info.update(proposed_fit=ps.tolist(),support_axes=axes)
+                # Replacing the whole program requires a material gain.
+                margin=max(.003,.15*mean(final)) if route['mode']=='rebuild' else .003
+                if route['mode']=='rebuild':
+                    from structural13 import verified_repairs
+                    info['verified_repair_axes']=verified_repairs(last_frame,pt,pr,detail['diagnosis'])
+                    axes=min(axes,info['verified_repair_axes'])
+                if not timed_out() and axes>=2 and mean(gains)>margin and fg(final,ps,eps=.003):
+                    current_shape=proposal.build(pq)
+                    selected,selected_reason,q,tris,final,R=proposal,'structural',pq,pt,ps,pr
+                    info.update(fit_selected=True)
+        except Exception as exc:
+            info.update(status='proposal_failed',error=type(exc).__name__+' '+str(exc)[:160])
+        events.append(dict(info,seconds=time.monotonic()-t0))
+    audit_start=time.monotonic()
     audit_error=None
     try:audit0=scores(audit,baseline_mesh,np.eye(3));af=scores(audit,tris,R)
     except Exception as exc:
@@ -1071,7 +1034,7 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
     safeguards={'allowed':True,'protected_feature_conflicts':[],'large_pose_supported':True,'metric_depth_contradiction':False}
     # One final candidate is chosen on fit only. Apply additional evidence
     # safeguards before the irrevocable commit, never optimize on audit.
-    if (commit_authorized and not return_proposal):
+    if commit_authorized:
         try:
             angle=float(np.degrees(np.linalg.norm(Rotation.from_matrix(R).as_rotvec())))
             if angle>8 and ortho_mode:
@@ -1100,17 +1063,20 @@ def refine(model,items,*,pose=True,trusted=False,iterations=None,structural_cand
             safeguards.update(allowed=False,error=type(exc).__name__+': '+str(exc)[:150])
     events.append(dict(stage='final_safeguards',**safeguards))
     accepted=bool(commit_authorized and safeguards['allowed'] and gate(start,final,audit0,af,weights=weights,groups=groups))
-    if not accepted and not return_proposal:q=model.q.copy();R=np.eye(3);final=start;af=audit0;selected=None;selected_reason=None
+    if not accepted:q=model.q.copy();R=np.eye(3);final=start;af=audit0;selected=None;selected_reason=None
     if accepted and selected_reason=='structural':
         try:tracker.update(selected.build(q))
         except Exception:tracker.invalidate(selected.build(q));events.append({'stage':'face_tracking','reason':'structural correspondence unresolved'})
     tracking=dict(events=tracker.events,final_tracks=tracker.snapshot() if accepted else tracker.initial,identity_is_hypothesis=True)
-    diagnostic='analysis_candidate_only_no_independent_audit' if not commit_authorized else 'structural_candidate_committed' if accepted and selected_reason=='structural' else 'numerical_update_committed' if accepted and (selected_reason=='exact_reparameterization' or any(e.get('accepted') for e in numeric) or any(e.get('stage') in ('pose_profile','profile') and e.get('accepted') for e in events)) else ('pose_only_committed' if accepted else 'audit_or_fit_rollback' if any(e.get('accepted') for e in numeric) else 'no_authorized_update')
+    diagnostic='analysis_candidate_only_no_independent_audit' if not commit_authorized else 'structural_candidate_committed' if accepted and selected_reason=='structural' else 'numerical_update_committed' if accepted and (any(e.get('accepted') for e in numeric) or any(e.get('stage') in ('pose_profile','profile') and e.get('accepted') for e in events)) else ('pose_only_committed' if accepted else 'audit_or_fit_rollback' if any(e.get('accepted') for e in numeric) else 'no_authorized_update')
     report=dict(status='accept' if accepted else 'rollback',refinement_outcome=diagnostic,
-                analysis_entered=True,parameter_count=len(model.fields),attempted_parameter_count=len(tried),attempted_parameter_ids=[model.fields[j][0] for j in sorted(tried)],selected_parameter_count=len(q),structural_committed=accepted and selected_reason=='structural',reparameterized_commit=accepted and selected_reason=='exact_reparameterization',numeric_attempted=bool(numeric),numeric_solver_called=any(e.get('solver_called') for e in numeric) or any(e.get('numeric_solver_called') for e in events if e['stage']=='reparameterization'),numeric_candidate_accepted=any(e.get('accepted') for e in numeric) or any(e.get('stage') in ('pose_profile','profile') and e.get('accepted') for e in events) or selected_reason=='exact_reparameterization',
+                analysis_entered=True,parameter_count=len(model.fields),attempted_parameter_count=len(tried),attempted_parameter_ids=[model.fields[j][0] for j in sorted(tried)],selected_parameter_count=len(q),structural_committed=accepted and selected_reason=='structural',reparameterized_commit=accepted and selected_reason=='exact_reparameterization',numeric_attempted=bool(numeric),numeric_solver_called=any(e.get('solver_called') for e in numeric),numeric_candidate_accepted=any(e.get('accepted') for e in numeric) or any(e.get('stage') in ('pose_profile','profile') and e.get('accepted') for e in events),
                 numeric_committed=diagnostic=='numerical_update_committed',fit_before=start.tolist(),fit_final=final.tolist(),audit_before=audit0.tolist(),audit_final=af.tolist(),events=events,
                 commit_authorized=commit_authorized,commit_safeguards=safeguards,face_tracking=tracking,observation_cache=[v.stats() for v in fit+audit],audit_error=audit_error,time_budget_seconds=float(max_seconds),time_budget_reached=timed_out() or convergence=="insufficient_probe_budget",convergence_status=convergence,adaptive_iterations=adaptive,profiled_fields=sorted(profile_visited),candidate_fit_scores=candidate_fit.tolist(),rotation=R.tolist(),log_parameters=q.tolist(),scale_source='relative only; no independently measured physical scale',
-                structural_route='evidence_supported_review_candidate' if route['eligible'] else 'uncertain_or_no_numeric_evidence' if np.mean(final)>.035 else 'not_requested',structural_route_reason=route_reason,structural_evidence=route,pose_ambiguous=pose_ambiguous,additional_api_calls=extra_calls,mock_proposal_calls=mock_calls)
+                structural_route='evidence_supported_review_candidate' if route['eligible'] else 'uncertain_or_no_numeric_evidence' if np.mean(final)>.035 else 'not_requested',edition='ECHO',echo_mode=route['mode'],structural_route_reason=route['reason'],structural_evidence=route,pose_ambiguous=pose_ambiguous,additional_api_calls=extra_calls,mock_proposal_calls=mock_calls)
+    report['stage_seconds']=dict(pose_and_setup=pose_finished-deadline+max(1.,float(max_seconds)),
+        numeric_and_diagnosis=search_finished-pose_finished,echo=audit_start-search_finished,
+        final_check=time.monotonic()-audit_start)
     if selected is not None:report['selected_source']=selected.source
     return q,R,report
 
@@ -1182,7 +1148,7 @@ def run(source,items,out,*,numeric=True,pose=True,prepared=None,trusted=False,st
         (out/'report.json').write_text(json.dumps(r,indent=2));return r
     if not analysis['analysis_complete']:return rollback('missing_or_invalid_fit_observations','analysis_partial')
     if analysis_only:return rollback('analysis-only requested or unresolved user locks','analysis_only')
-    try:q,R,report=refine(m,items,pose=pose,iterations=None if numeric else 0,trusted=trusted,preanalysis=analysis,max_seconds=max_seconds,view_cache=views_cache,initial_mesh=first_mesh,structural_ai=structural_ai,structural_provider=structural_provider,allow_reparam=not (locked_fields or editable_fields is not None),structural_candidate=Path(structural_candidate).read_text(encoding='utf-8') if structural_candidate else None)
+    try:q,R,report=refine(m,items,pose=pose,iterations=None if numeric else 0,trusted=trusted,preanalysis=analysis,max_seconds=max_seconds,view_cache=views_cache,initial_mesh=first_mesh,structural_ai=structural_ai,structural_provider=structural_provider,evidence_dir=out/"echo",echo_enabled=not (locked_fields or editable_fields is not None),structural_candidate=Path(structural_candidate).read_text(encoding='utf-8') if structural_candidate else None)
     except Exception as exc:return rollback(type(exc).__name__+': '+str(exc)[:250],'refinement_error_rolled_back')
     report.update(view_policy=view_policy,parameterization=admission,analysis_complete=analysis['analysis_complete'],adapter='native13',errors=[],final_score=max(0.,1.-float(np.mean(report['fit_final']))),score_definition='1 minus native view loss; not legacy score',audit_decision=report['status'])
     if report.get('selected_source') is not None:

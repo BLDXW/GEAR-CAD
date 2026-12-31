@@ -24,7 +24,7 @@ class Migration(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'offline'):
                 gear10.main()
             self.assertIn('--craft',sys.argv)
-            self.assertNotIn('--structural-ai',sys.argv)
+            self.assertNotIn('--echo-ai',sys.argv)
             self.assertNotIn('--live',sys.argv)
 
     def test_old_flags_do_not_authorize_ai(self):

@@ -58,7 +58,7 @@ class InterfaceTests(unittest.TestCase):
                 out=self.d/str(mode)
                 args=['gear10.py',str(self.src),'--out',str(out),'--weights',str(self.src/'plan.json'),'--width','40']
                 if mode>=4:args+=['--craft','--craft-root',str(self.d)]
-                if mode==5:args+=['--structural-ai']
+                if mode==5:args+=['--echo-ai']
                 with patch.object(sys,'argv',args),patch.dict(os.environ,MOONSHOT_API_KEY='dummy',OPENAI_API_KEY='dummy',GEAR_MODEL='mock',GEAR_KEY='dummy',GEAR_CHAT_URL='http://localhost/test'),patch.object(g.vg,'predict',self.infer),patch.object(g.subprocess,'run',self.craft),patch('correction10.request_json',side_effect=AssertionError('locked fields forbid edits')):
                     report=g.main()
                 self.assertTrue((out/'gear/result.step').is_file())

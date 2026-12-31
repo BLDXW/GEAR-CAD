@@ -2,12 +2,17 @@
 if __name__ == "__main__":
     import os, sys
     from pathlib import Path
-    release = os.environ.get("GEAR_VERSION", "1.6.0")
+    release = os.environ.get("GEAR_VERSION", "ECHO")
     if release in ("1.4.2", "1.5.0"):
         script = Path(__file__).resolve().parents[1] / ("baseline142" if release == "1.4.2" else "baseline150") / Path(__file__).name
         os.execv(sys.executable, [sys.executable, "-X", "utf8", str(script), *sys.argv[1:]])
-    if release != "1.6.0":
-        raise SystemExit("GEAR_VERSION must be 1.6.0, 1.5.0 or 1.4.2")
+    if release == "1.6.0":
+        script = Path(__file__).resolve().parents[2] / "GEAR-CAD" / "Main" / Path(__file__).name
+        if not script.is_file() or script.resolve()==Path(__file__).resolve():
+            raise SystemExit("Use the separate 1.6.0 checkout")
+        os.execv(sys.executable, [sys.executable, "-X", "utf8", str(script), *sys.argv[1:]])
+    if release != "ECHO":
+        raise SystemExit("GEAR_VERSION must be ECHO, 1.6.0, 1.5.0 or 1.4.2")
 
 from pathlib import Path
 import argparse, json, os, subprocess, sys
@@ -17,6 +22,7 @@ from astra10 import config as ai_config, profile as ai_profile
 from solid09 import camera,png
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parent
+ASSETS=ROOT.parent/'GEAR-CAD' if (ROOT.parent/'GEAR-CAD').is_dir() else ROOT
 import itertools
 import hashlib
 import datetime
@@ -400,13 +406,8 @@ def selftest(out,args):
 
 
 def generation_views(views):
-    # With only four photographs, one is held out from the numerical solver
-    # but shared with initial generation, as in the frozen Batch protocol.
-    # Do not mutate the original role assignments.
-    if len(views)==4 and sum(v.get('split')=='fit' for v in views)==3:
-        return [dict(v,split='fit',generation_shared=v['split']=='audit') for v in views]
-    if sum(v.get('split')=='fit' for v in views)<4:
-        raise ValueError('Direct generation needs four usable views')
+    if sum(v.get('split')=='fit' for v in views)<3:
+        raise ValueError('Direct generation needs at least three fit views')
     return views
 
 def main(argv=None):
@@ -417,7 +418,7 @@ def main(argv=None):
     cli=argparse.ArgumentParser(epilog='Use gear10.py batch --help for offline generation plans and resume.')
     cli.add_argument('source',type=Path,nargs='?')
     cli.add_argument('--self-test',action='store_true')
-    cli.add_argument('--version',action='version',version='GEAR-CAD 1.6.0')
+    cli.add_argument('--version',action='version',version='GEAR-CAD ECHO')
     cli.add_argument('--benchcad',action='store_true',help='Known orthographic BenchCAD cameras, offline by default')
     cli.add_argument('--initial',type=Path,help='Existing initial.json for --benchcad')
     cli.add_argument('--benchcad-source',type=Path,help='Optional official scorer repository, evaluation after model selection only')
@@ -433,12 +434,12 @@ def main(argv=None):
     cli.add_argument('--execution-repair-ai',action='store_true')
     cli.add_argument('--direct',action='store_true',help='Explicitly authorize one direct CadQuery generation call')
     cli.add_argument('--cadquery',type=Path,help='Offline CadQuery source, use new native parameter host')
-    cli.add_argument('--structural-ai',action='store_true',help='Explicitly authorize at most one additional localized AI edit request after numeric evidence routing')
-    cli.add_argument('--structural-candidate',type=Path,help='Optional offline candidate; only considered when deterministic routing permits')
+    cli.add_argument('--echo-ai',dest='structural_ai',action='store_true',help='Explicitly authorize at most one additional AI request for a local edit or complete rebuild after numeric evidence routing')
+    cli.add_argument('--structural-candidate',type=Path,help='ECHO response JSON, or local CSG candidate in source coordinates')
     cli.add_argument('--craft-plan',type=Path,help='Optional cached CRAFT IR, compile to generic CadQuery without paid API')
     cli.add_argument('--width',type=float,help='Measured base box X width in mm')
-    cli.add_argument('--weights',type=Path,default=ROOT/'weights/model.pt')
-    cli.add_argument('--craft-root',type=Path,default=ROOT/'CRAFT-main')
+    cli.add_argument('--weights',type=Path,default=ASSETS/'weights/model.pt')
+    cli.add_argument('--craft-root',type=Path,default=ASSETS/'CRAFT-main')
     cli.add_argument('--craft-python',default=os.environ.get('CRAFT_PYTHON',sys.executable))
     cli.add_argument('--out',type=Path)
     cli.add_argument('--provider',choices=['kimi','openai'],help='Default kimi; can also set GEAR_PROVIDER')
@@ -448,7 +449,7 @@ def main(argv=None):
         from tkinter import filedialog,messagebox,simpledialog
         root=tk.Tk()
         root.withdraw()
-        mode=simpledialog.askinteger("GEAR-CAD 1.6.0 research preview",
+        mode=simpledialog.askinteger("GEAR-CAD ECHO research preview",
             "1  离线自检（建议首次运行）\n2  已标定 工程\n3  照片 + 本地 plan.json 或 initial.json\n4  照片 + Kimi 直接 CadQuery 初建\n5  可选 CRAFT 初建\n输入模式编号",
             initialvalue=1,minvalue=1,maxvalue=5,parent=root)
         if mode is None:return
@@ -464,7 +465,7 @@ def main(argv=None):
             if mode>=4:
                 if not messagebox.askyesno('确认联网','拟合照片将交给配置的 AI 服务。模式4为直接CadQuery，模式5使用CRAFT初建。可能产生API费用。继续？',parent=root):return
                 sys.argv.append('--direct' if mode==4 else '--craft')
-                if messagebox.askyesno('可选AI结构纠错','只在数值算法不能解释局部多视角残差时，允许额外1次AI结构纠错请求？',default='no',parent=root):sys.argv.append('--structural-ai')
+                if messagebox.askyesno('可选AI结构纠错','允许在连续优化停滞后，额外付费请求一次局部修正或整体重建？将发送当前 CAD 源码、拟合照片及差异图。',default='no',parent=root):sys.argv.append('--echo-ai')
             if mode>=4:
                 provider_name,model,_,keyvar=ai_profile()
                 if not os.getenv(keyvar):
@@ -477,9 +478,11 @@ def main(argv=None):
     cli.add_argument('--live',action='store_true',help=argparse.SUPPRESS)
     a=cli.parse_args(argv)
     if a.select_views_only and any([a.direct,a.craft,a.cadquery,a.craft_plan,a.initial_step,a.live,a.structural_ai,a.structural_candidate,a.self_test]):cli.error('Selection-only is an offline view diagnostic; do not request CAD generation/refinement')
+    if a.structural_ai and (a.execution_repair_ai or a.structural_candidate):
+        cli.error('Choose one extra request path or a cached proposal')
     if a.execution_repair_ai and not a.direct:cli.error('repair requires --direct')
     if a.old_mode or a.live:
-        print('Compatibility flags use 1.6.0. Extra AI requires --structural-ai.',file=sys.stderr)
+        print('Compatibility flags use ECHO. Extra AI requires --echo-ai.',file=sys.stderr)
     if not 1<=a.refine_seconds<=3600:cli.error('--refine-seconds must be in [1,3600]')
     if (a.direct or a.cadquery or a.craft_plan or a.initial_step) and (a.craft or a.width is not None):cli.error('Direct native host cannot use CRAFT, legacy AI correction, or box-only width override')
     if sum(bool(x) for x in (a.direct,a.cadquery,a.craft_plan))>1:cli.error('Choose exactly one direct initialization source')
@@ -580,7 +583,7 @@ def dispatch(src,out,a):
         if not a.benchcad:
             cloud=poses(views,a.weights,out,batch_size=a.vggt_batch_size)
             # Fit-only point cloud summary, relative gauge. Registration uses
-            # full fit cloud. Four-photo generation shares one image, logged below.
+            # full fit cloud.
             lo,hi=np.quantile(cloud,[.02,.98],axis=0);scale=max(float((hi-lo).max()),1e-10)
             evidence={'center':((lo+hi)/2).tolist(),'size':scale,
                       'world_extent_ratios':((hi-lo)/scale).tolist(),

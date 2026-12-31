@@ -397,7 +397,8 @@ def axis_count(views,indices):
     from view_geometry import basis
     axes=[]
     for j in indices:
-        d=basis(views[j].v['front'])[2]
+        v=views[j].v
+        d=basis(v['front'])[2] if 'front' in v else np.asarray(v['R'],float)[2]
         if not any(abs(d@a)>math.cos(math.radians(5)) for a in axes):axes.append(d)
     return len(axes)
 

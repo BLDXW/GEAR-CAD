@@ -12,15 +12,19 @@ def settings():
     return urlsplit(cfg.endpoint), cfg.key, cfg.model
 
 
-def request_json(request, images, *, cap=None):
+def request_json(request, images, *, cap=None, timeout=None):
     cfg = config(correction=True)
     url = urlsplit(cfg.endpoint)
-    content = [dict(type="text", text="Return a JSON object only. " + json.dumps(request, allow_nan=False))]
-    for img in images:
-        content.append(dict(type="image_url", image_url=dict(url="data:image/png;base64," +
-                                                            base64.b64encode(img).decode("ascii"))))
-    payload = dict(model=cfg.model, messages=[dict(role="user", content=content)],
-                   response_format=dict(type="json_object"))
+    if request.get('mode') in ('local','rebuild') and 'observations' in request:
+        from structural13 import review_messages
+        messages=review_messages(request,images)
+    else:
+        content = [dict(type="text", text="Return a JSON object only. " + json.dumps(request, allow_nan=False))]
+        for img in images:
+            content.append(dict(type="image_url", image_url=dict(url="data:image/png;base64," +
+                                                                base64.b64encode(img).decode("ascii"))))
+        messages=[dict(role="user", content=content)]
+    payload = dict(model=cfg.model, messages=messages,response_format=dict(type="json_object"))
     if cap is not None:
         payload["max_completion_tokens"] = cap
     data = json.dumps(normalize(cfg, payload, preserve_requested=cap is not None)).encode()
@@ -28,7 +32,7 @@ def request_json(request, images, *, cap=None):
     begin_call(cfg, stage)
     start = time.monotonic()
     conn = (http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection)(
-        url.hostname, url.port, timeout=cfg.timeout)
+        url.hostname, url.port, timeout=cfg.timeout if timeout is None else min(timeout,cfg.timeout))
     try:
         conn.request("POST", url.path + ("?" + url.query if url.query else ""), data,
                      {"Authorization": "Bearer " + cfg.key, "Content-Type": "application/json"})
